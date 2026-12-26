@@ -11,6 +11,19 @@ const { prepareImageForLLM } = require('./utils');
 const { getAnalysisPrompt } = require('./prompts/analysis-prompt');
 const { getTechnicalPrompt } = require('./prompts/technical-prompt');
 
+// Same page, same key: https://example.com/ and https://example.com must match
+function normalizeUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.pathname === '/') u.pathname = '';
+    return u.href.replace(/\/$/, '') || rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+const textOf = response => response.content.find(block => block.type === 'text').text;
+
 class LLMAnalyzer {
   constructor(options = {}) {
     this.provider = options.provider || 'anthropic';
@@ -55,10 +68,10 @@ class LLMAnalyzer {
         throw new Error('ANTHROPIC_API_KEY environment variable is required. Please set it in your .env file.');
       }
       
-      console.log(`API Key loaded from environment: ${apiKey.substring(0, 8)}...`);
       
       this.client = new Anthropic({
         apiKey: apiKey,
+        maxRetries: 4,
       });
       
       if (!this.client) {
@@ -104,15 +117,7 @@ class LLMAnalyzer {
         const imageData = await prepareImageForLLM(filePath);
 
         // Use URL map first, fall back to filename-based extraction
-        // Normalize URL: strip trailing slash from root paths so that
-        // https://example.com/ and https://example.com group into the same page.
-        const rawUrl = urlMap[file] || this.extractUrlFromFilename(file);
-        let url = rawUrl;
-        try {
-          const u = new URL(rawUrl);
-          if (u.pathname === '/') u.pathname = '';
-          url = u.href.replace(/\/$/, '') || rawUrl;
-        } catch (_) {}
+        const url = normalizeUrl(urlMap[file] || this.extractUrlFromFilename(file));
 
         screenshots.push({
           filename: file,
@@ -194,7 +199,7 @@ class LLMAnalyzer {
     const analysisData = [];
 
     for (const [url, pageScreenshots] of screenshotsByUrl) {
-      const matchingLighthouse = lighthouseData.find(lh => lh.url === url);
+      const matchingLighthouse = lighthouseData.find(lh => normalizeUrl(lh.url) === url);
 
       // Sort so baseline comes first, then interactions in order
       pageScreenshots.sort((a, b) => a.filename.localeCompare(b.filename));
@@ -270,26 +275,27 @@ class LLMAnalyzer {
         }
       }
       
-      analysis.pageAnalyses = pageAnalyses;
+      // Leave failed pages out, so no scores are generated for pages nobody analyzed
+      const succeeded = pageAnalyses.filter(page => !page.error);
+      if (succeeded.length === 0) {
+        throw new Error(`Every page failed to analyze: ${pageAnalyses[0]?.error || 'no pages'}`);
+      }
+      analysis.pageAnalyses = succeeded;
+      analysis.failedPages = pageAnalyses.filter(page => page.error).map(page => page.url);
       
       // 2. Generate technical summary
       console.log('🔧 Generating technical summary...');
       try {
-        analysis.technicalSummary = await this.generateTechnicalSummary(pageAnalyses, lighthouseData);
+        analysis.technicalSummary = await this.generateTechnicalSummary(lighthouseData);
       } catch (error) {
         console.error('Error generating technical summary:', error);
-        analysis.technicalSummary = 'Technical summary generation failed';
+        analysis.technicalSummary = 'No technical performance data is available for this site.';
       }
       
       // 3. Generate overview
       console.log('📊 Generating overview...');
-      try {
-        analysis.overview = await this.generateOverview(pageAnalyses, analysis.technicalSummary);
-      } catch (error) {
-        console.error('Error generating overview:', error);
-        analysis.overview = 'Overview generation failed';
-      }
-      
+      analysis.overview = await this.generateOverview(succeeded, analysis.technicalSummary);
+
       return analysis;
       
     } catch (error) {
@@ -332,13 +338,13 @@ class LLMAnalyzer {
 
         const response = await this.client.messages.create({
           model: this.model,
-          max_tokens: 4000,
+          max_tokens: 8000,
           messages: [{ role: 'user', content: contentBlocks }]
         });
 
         return {
           url,
-          analysis: response.content[0].text,
+          analysis: textOf(response),
           screenshots: screenshots.map(s => s.filename),
           screenshotCount: screenshots.length,
           lighthouse: lighthouseData ? 'included' : 'not_available',
@@ -369,7 +375,7 @@ class LLMAnalyzer {
 
         const response = await this.client.chat.completions.create({
           model: this.model,
-          max_tokens: 4000,
+          max_tokens: 8000,
           messages: [{ role: 'user', content: contentBlocks }]
         });
 
@@ -391,13 +397,17 @@ class LLMAnalyzer {
     }
   }
   
-  async generateTechnicalSummary(pageAnalyses, lighthouseData) {
-    const prompt = getTechnicalPrompt(this.orgContext, pageAnalyses, lighthouseData);
+  async generateTechnicalSummary(lighthouseData) {
+    if (lighthouseData.length === 0) return 'No technical performance data is available for this site.';
+
+    const prompt = getTechnicalPrompt('summary', {
+      lighthouseData: lighthouseData.map(({ url, data }) => ({ url, lighthouse: data })),
+    });
     
     if (this.provider === 'anthropic') {
       const response = await this.client.messages.create({
         model: this.model,
-        max_tokens: 3000,
+        max_tokens: 6000,
         messages: [
           {
             role: 'user',
@@ -406,11 +416,11 @@ class LLMAnalyzer {
         ]
       });
       
-      return response.content[0].text;
+      return textOf(response);
     } else if (this.provider === 'openai') {
       const response = await this.client.chat.completions.create({
         model: this.model,
-        max_tokens: 3000,
+        max_tokens: 6000,
         messages: [
           {
             role: 'user',
@@ -464,7 +474,7 @@ Strategic improvements for future consideration.`;
     if (this.provider === 'anthropic') {
       const response = await this.client.messages.create({
         model: this.model,
-        max_tokens: 2000,
+        max_tokens: 6000,
         messages: [
           {
             role: 'user',
@@ -473,11 +483,11 @@ Strategic improvements for future consideration.`;
         ]
       });
       
-      return response.content[0].text;
+      return textOf(response);
     } else if (this.provider === 'openai') {
       const response = await this.client.chat.completions.create({
         model: this.model,
-        max_tokens: 2000,
+        max_tokens: 6000,
         messages: [
           {
             role: 'user',

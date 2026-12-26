@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon --ignore 'data/' server.js",
-    "test": "node tests/test-llm-analysis.js"
+    "test": "node tests/test-pipeline-units.js",
+    "test:live": "node tests/test-llm-analysis.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.24.3",

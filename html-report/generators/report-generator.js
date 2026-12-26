@@ -72,7 +72,8 @@ class ReportGenerator {
         primary_goal: analysisData.orgContext?.primary_goal || analysisData.metadata.primary_goal || '',
         industry: analysisData.orgContext?.industry || analysisData.metadata.industry || '',
         generated_at: new Date().toISOString(),
-        total_pages: processedPageAnalyses.length
+        total_pages: processedPageAnalyses.length,
+        failed_pages: analysisData.metadata.failed_pages || []
       },
       // Add screenshot data directly to the report
       screenshots: await this.getScreenshotData()

@@ -27,7 +27,8 @@ async function analysis(data, onProgress) {
     path.join(__dirname, 'data', `job_${captureJobId}`, 'desktop');
 
   // Analysis outputs
-  const analysisDataDir = path.resolve(__dirname, 'data');
+  // Per job, so concurrent jobs and earlier sites can't leak into this report
+  const analysisDataDir = path.join(__dirname, 'data', `job_${captureJobId}`);
 
   console.log(`📸 Screenshots dir: ${screenshotsDir}`);
   console.log(`📁 Analysis output: ${analysisDataDir}`);

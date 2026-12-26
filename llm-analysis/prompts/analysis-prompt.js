@@ -376,11 +376,11 @@ function formatLighthouseMetrics(lighthouse) {
 
   return `
   Core Web Vitals:
-  - First Contentful Paint: ${lighthouse.metrics.firstContentfulPaint || 'N/A'}ms
-  - Largest Contentful Paint: ${lighthouse.metrics.largestContentfulPaint || 'N/A'}ms
-  - Total Blocking Time: ${lighthouse.metrics.totalBlockingTime || 'N/A'}ms
-  - Cumulative Layout Shift: ${lighthouse.metrics.cumulativeLayoutShift || 'N/A'}
-  - Speed Index: ${lighthouse.metrics.speedIndex || 'N/A'}
+  - First Contentful Paint: ${lighthouse.metrics.firstContentfulPaint ?? 'N/A'}ms
+  - Largest Contentful Paint: ${lighthouse.metrics.largestContentfulPaint ?? 'N/A'}ms
+  - Total Blocking Time: ${lighthouse.metrics.totalBlockingTime ?? 'N/A'}ms
+  - Cumulative Layout Shift: ${lighthouse.metrics.cumulativeLayoutShift ?? 'N/A'}
+  - Speed Index: ${lighthouse.metrics.speedIndex ?? 'N/A'}
 
   Overall Scores:
   - Performance: ${lighthouse.scores?.performance ? (lighthouse.scores.performance.score * 100).toFixed(1) + '%' : 'N/A'}

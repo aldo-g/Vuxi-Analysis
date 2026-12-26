@@ -151,6 +151,11 @@ function getScoringDefinitions() {
     }
   }
   
+  function formatVital(vital, unit) {
+    if (!vital) return 'N/A';
+    return `${Number(vital.value.toFixed(3))}${unit} (Score: ${(vital.score * 100).toFixed(0)}%)`;
+  }
+  
   function formatTechnicalMetrics(lighthouse) {
     if (!lighthouse || !lighthouse.metrics) return 'No technical metrics available';
   
@@ -158,15 +163,14 @@ function getScoringDefinitions() {
   
     return `
     Core Web Vitals:
-    - LCP: ${coreWebVitals?.lcp?.displayValue || 'N/A'} (${coreWebVitals?.lcp?.score ? 'Score: ' + (coreWebVitals.lcp.score * 100).toFixed(0) + '%' : 'N/A'})
-    - FID: ${coreWebVitals?.fid?.displayValue || 'N/A'} (${coreWebVitals?.fid?.score ? 'Score: ' + (coreWebVitals.fid.score * 100).toFixed(0) + '%' : 'N/A'})
-    - CLS: ${coreWebVitals?.cls?.displayValue || 'N/A'} (${coreWebVitals?.cls?.score ? 'Score: ' + (coreWebVitals.cls.score * 100).toFixed(0) + '%' : 'N/A'})
+    - LCP: ${formatVital(coreWebVitals?.lcp, 'ms')}
+    - Total Blocking Time (lab stand-in for input delay): ${formatVital(coreWebVitals?.fid, 'ms')}
+    - CLS: ${formatVital(coreWebVitals?.cls, '')}
   
     Performance Metrics:
-    - First Contentful Paint: ${metrics.firstContentfulPaint || 'N/A'}ms
-    - Time to Interactive: ${metrics.interactive || 'N/A'}ms
-    - Total Blocking Time: ${metrics.totalBlockingTime || 'N/A'}ms
-    - Speed Index: ${metrics.speedIndex || 'N/A'}
+    - First Contentful Paint: ${metrics.firstContentfulPaint ?? 'N/A'}ms
+    - Time to Interactive: ${metrics.interactive ?? 'N/A'}ms
+    - Speed Index: ${metrics.speedIndex ?? 'N/A'}
   
     Performance Score: ${scores?.performance ? (scores.performance.score * 100).toFixed(1) + '%' : 'N/A'}
   

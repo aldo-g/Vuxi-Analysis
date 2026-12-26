@@ -119,7 +119,6 @@ class LLMAnalysisService {
         throw new Error('ANTHROPIC_API_KEY environment variable is required. Please add it to your .env file.');
       }
       
-      console.log('API Key loaded from environment:', process.env.ANTHROPIC_API_KEY ? `${process.env.ANTHROPIC_API_KEY.substring(0, 7)}...` : 'NOT FOUND');
       
       // Ensure output directory exists
       await fs.ensureDir(this.outputDir);
@@ -189,11 +188,11 @@ class LLMAnalysisService {
         console.log(`🎯 Filtered to ${screenshots.length} screenshots and ${lighthouseData.length} lighthouse reports`);
       }
       
-      if (screenshots.length === 0 && lighthouseData.length === 0) {
+      if (screenshots.length === 0) {
         console.log('⚠️  No data to analyze after filtering');
         return {
           success: false,
-          error: 'No screenshots or lighthouse data found for the specified URLs',
+          error: 'No screenshots found to analyze',
           analysis: null,
           stats: {}
         };

@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
 const path = require('path');
 const fs = require('fs-extra');
@@ -15,11 +16,30 @@ const { EnhancedScreenshotService } = require('./screenshot/enhanced-integration
 
 // Analysis pipeline modules
 const { analysis } = require('./index');
+const { createJobQueue } = require('./job-queue');
 
 const app = express();
 const PORT = process.env.PIPELINE_PORT || 3001;
+const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:3000';
+const PIPELINE_SECRET = process.env.PIPELINE_SECRET;
+
+if (!PIPELINE_SECRET) {
+  console.error('❌ PIPELINE_SECRET is not set. It must match the value used by vuxi-frontend.');
+  process.exit(1);
+}
 
 app.use(cors());
+
+// Only the frontend server may call the API
+const sha256 = value => crypto.createHash('sha256').update(value).digest();
+app.use('/api', (req, res, next) => {
+  const given = req.get('x-pipeline-secret') || '';
+  if (!crypto.timingSafeEqual(sha256(given), sha256(PIPELINE_SECRET))) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  next();
+});
+
 app.use(express.json({ limit: '10mb' }));
 
 const supabase = createClient(
@@ -30,24 +50,8 @@ const supabase = createClient(
 // ─── Job state ────────────────────────────────────────────────────────────────
 
 const jobs = new Map();
-const MAX_CONCURRENT_JOBS = 1;
-
-function activeJobCount() {
-  const activeStatuses = new Set([
-    JOB_STATUS.RUNNING,
-    JOB_STATUS.URL_DISCOVERY,
-    JOB_STATUS.SCREENSHOT_CAPTURE,
-    JOB_STATUS.LIGHTHOUSE,
-    JOB_STATUS.LLM_ANALYSIS,
-    JOB_STATUS.FORMATTING,
-    JOB_STATUS.REPORT_GENERATION,
-  ]);
-  let count = 0;
-  for (const job of jobs.values()) {
-    if (activeStatuses.has(job.status)) count++;
-  }
-  return count;
-}
+const MAX_CONCURRENT_JOBS = Number(process.env.MAX_CONCURRENT_JOBS) || 1;
+const MAX_WAITING_JOBS = 20;
 
 // Unified status covering both capture and analysis phases
 const JOB_STATUS = {
@@ -97,6 +101,11 @@ async function loadJob(jobId) {
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
   };
+  // An unfinished job that isn't in memory was interrupted by a restart
+  if (!PERSIST_STATUSES.has(job.status)) {
+    job.status = JOB_STATUS.FAILED;
+    job.error = 'The service restarted while this job was running. Please try again.';
+  }
   jobs.set(jobId, job);
   return job;
 }
@@ -115,6 +124,64 @@ function updateJobStatus(jobId, status, updates = {}) {
   console.log(`📊 Job ${jobId.slice(0, 8)}: ${status} — ${updates.progress?.message || ''}`);
   if (PERSIST_STATUSES.has(status)) persistJob(job);
 }
+
+// ─── Reporting back to the frontend ───────────────────────────────────────────
+
+// The frontend owns the database record for a run: it saves the report, emails the
+// user, and refunds the credit on failure.
+async function notifyFrontend(job, payload) {
+  const analysisRunId = job.analysisData?.analysisRunId;
+  if (!analysisRunId) return;
+
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const response = await fetch(`${FRONTEND_URL}/api/analysis/save`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-pipeline-secret': PIPELINE_SECRET },
+        body: JSON.stringify({ analysisRunId, ...payload }),
+      });
+      if (response.ok) return;
+      lastError = new Error(`HTTP ${response.status}`);
+    } catch (err) {
+      lastError = err;
+    }
+    if (attempt < 3) await new Promise(resolve => setTimeout(resolve, attempt * 2000));
+  }
+  throw new Error(`Could not save the result: ${lastError.message}`);
+}
+
+// Must finish before the job is marked completed, so clients can open the saved report
+async function saveReport(job, reportData) {
+  delete reportData.screenshots; // base64 copies, already in Supabase Storage
+  await notifyFrontend(job, {
+    status: 'completed',
+    reportData,
+    overallScore: reportData.overall_summary?.overall_score ?? null,
+  });
+}
+
+async function failJob(jobId, err) {
+  console.error(`❌ Job ${jobId.slice(0, 8)} failed:`, err.message);
+  updateJobStatus(jobId, JOB_STATUS.FAILED, {
+    error: err.message,
+    errorType: err.errorType || classifyError(err.message),
+    progress: { stage: 'failed', percentage: 0, message: `Failed: ${err.message}` },
+  });
+  await notifyFrontend(jobs.get(jobId), { status: 'failed', error: err.message });
+}
+
+const queue = createJobQueue({
+  maxRunning: MAX_CONCURRENT_JOBS,
+  maxWaiting: MAX_WAITING_JOBS,
+  onStart: jobId => updateJobStatus(jobId, JOB_STATUS.RUNNING, {
+    progress: { stage: 'starting', percentage: 5, message: 'Starting...' },
+  }),
+  onWaiting: (jobId, position) => updateJobStatus(jobId, JOB_STATUS.PENDING, {
+    progress: { stage: 'queued', percentage: 0, message: `Waiting in queue (position ${position})` },
+  }),
+  onFail: failJob,
+});
 
 // ─── Error classification ─────────────────────────────────────────────────────
 
@@ -181,6 +248,15 @@ async function uploadScreenshotsToSupabase(jobId, successful) {
 }
 
 // ─── Download helper (for remote storageUrls) ─────────────────────────────────
+
+// Screenshot URLs come from the client, so only fetch from our own storage
+function isStorageUrl(url) {
+  try {
+    return new URL(url).origin === new URL(process.env.SUPABASE_URL).origin;
+  } catch {
+    return false;
+  }
+}
 
 function downloadFile(url, destPath) {
   return new Promise((resolve, reject) => {
@@ -338,6 +414,8 @@ async function processJob(jobId) {
     throw new Error(result.error || 'Analysis failed');
   }
 
+  await saveReport(job, result.reportData);
+
   updateJobStatus(jobId, JOB_STATUS.COMPLETED, {
     results: {
       captureJobId: jobId,
@@ -396,7 +474,7 @@ app.post('/api/pipeline', async (req, res) => {
     if (!process.env.ANTHROPIC_API_KEY) {
       return res.status(500).json({ error: 'ANTHROPIC_API_KEY not configured' });
     }
-    if (activeJobCount() >= MAX_CONCURRENT_JOBS) {
+    if (queue.isFull()) {
       return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' });
     }
 
@@ -415,19 +493,7 @@ app.post('/api/pipeline', async (req, res) => {
 
     console.log(`🚀 Job ${jobId.slice(0, 8)} created for ${analysisData.websiteUrl}`);
 
-    setImmediate(() => {
-      updateJobStatus(jobId, JOB_STATUS.RUNNING, {
-        progress: { stage: 'starting', percentage: 5, message: 'Starting pipeline...' },
-      });
-      processJob(jobId).catch(err => {
-        console.error(`❌ Job ${jobId.slice(0, 8)} failed:`, err.message);
-        updateJobStatus(jobId, JOB_STATUS.FAILED, {
-          error: err.message,
-          errorType: err.errorType || classifyError(err.message),
-          progress: { stage: 'failed', percentage: 0, message: `Job failed: ${err.message}` },
-        });
-      });
-    });
+    queue.add(jobId, () => processJob(jobId));
 
     res.json({ success: true, jobId, status: JOB_STATUS.PENDING });
   } catch (err) {
@@ -463,7 +529,7 @@ app.get('/api/pipeline/:jobId', async (req, res) => {
 app.post('/api/capture', async (req, res) => {
   const { baseUrl, options = {} } = req.body || {};
   if (!baseUrl) return res.status(400).json({ error: 'baseUrl is required' });
-  if (activeJobCount() >= MAX_CONCURRENT_JOBS) {
+  if (queue.isFull()) {
     return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' });
   }
 
@@ -484,19 +550,7 @@ app.post('/api/capture', async (req, res) => {
   jobs.set(jobId, job);
   await persistJob(job);
 
-  setImmediate(() => {
-    updateJobStatus(jobId, JOB_STATUS.RUNNING, {
-      progress: { stage: 'starting', percentage: 5, message: 'Starting capture...' },
-    });
-    runCapturePhase(jobId).catch(err => {
-      console.error(`❌ Capture job ${jobId.slice(0, 8)} failed:`, err.message);
-      updateJobStatus(jobId, JOB_STATUS.FAILED, {
-        error: err.message,
-        errorType: err.errorType || classifyError(err.message),
-        progress: { stage: 'failed', percentage: 0, message: `Capture failed: ${err.message}` },
-      });
-    });
-  });
+  queue.add(jobId, () => runCapturePhase(jobId));
 
   res.json({ jobId, status: JOB_STATUS.PENDING });
 });
@@ -527,7 +581,7 @@ app.post('/api/analysis', async (req, res) => {
     if (!analysisData || !captureJobId) {
       return res.status(400).json({ error: 'Missing required fields: analysisData and captureJobId' });
     }
-    if (activeJobCount() >= MAX_CONCURRENT_JOBS) {
+    if (queue.isFull()) {
       return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' });
     }
     if (!process.env.ANTHROPIC_API_KEY) {
@@ -540,18 +594,13 @@ app.post('/api/analysis', async (req, res) => {
       // Upgrade the capture job to a full analysis job
       captureJob._captureOnly = false;
       captureJob.analysisData = { ...captureJob.analysisData, ...analysisData };
-      jobs.set(captureJobId, captureJob);
-
-      // Run analysis phase on the already-captured screenshots
-      setImmediate(() => {
-        runAnalysisPhase(captureJobId).catch(err => {
-          console.error(`❌ Analysis phase ${captureJobId.slice(0, 8)} failed:`, err.message);
-          updateJobStatus(captureJobId, JOB_STATUS.FAILED, {
-            error: err.message,
-            progress: { stage: 'failed', percentage: 0, message: `Analysis failed: ${err.message}` },
-          });
-        });
+      // Leave 'completed' (from the capture) before the client starts polling for the analysis
+      updateJobStatus(captureJobId, JOB_STATUS.PENDING, {
+        progress: { stage: 'initializing', percentage: 0, message: 'Starting analysis...' },
       });
+      await persistJob(captureJob);
+
+      queue.add(captureJobId, () => runAnalysisPhase(captureJobId));
 
       return res.json({ success: true, jobId: captureJobId, status: captureJob.status });
     }
@@ -572,32 +621,8 @@ app.post('/api/analysis', async (req, res) => {
     jobs.set(jobId, job);
     await persistJob(job);
 
-    setImmediate(() => {
-      if (hasScreenshots) {
-        // Screenshots already provided — skip capture, run analysis directly
-        updateJobStatus(jobId, JOB_STATUS.RUNNING, {
-          progress: { stage: 'starting', percentage: 50, message: 'Starting analysis on provided screenshots...' },
-        });
-        runAnalysisPhase(jobId).catch(err => {
-          console.error(`❌ Analysis phase ${jobId.slice(0, 8)} failed:`, err.message);
-          updateJobStatus(jobId, JOB_STATUS.FAILED, {
-            error: err.message,
-            progress: { stage: 'failed', percentage: 0, message: `Analysis failed: ${err.message}` },
-          });
-        });
-      } else {
-        updateJobStatus(jobId, JOB_STATUS.RUNNING, {
-          progress: { stage: 'starting', percentage: 5, message: 'Starting analysis...' },
-        });
-        processJob(jobId).catch(err => {
-          console.error(`❌ Job ${jobId.slice(0, 8)} failed:`, err.message);
-          updateJobStatus(jobId, JOB_STATUS.FAILED, {
-            error: err.message,
-            progress: { stage: 'failed', percentage: 0, message: `Analysis failed: ${err.message}` },
-          });
-        });
-      }
-    });
+    // Screenshots already provided — skip capture, run analysis directly
+    queue.add(jobId, () => (hasScreenshots ? runAnalysisPhase(jobId) : processJob(jobId)));
 
     res.json({ success: true, jobId, status: JOB_STATUS.PENDING });
   } catch (err) {
@@ -618,7 +643,7 @@ app.get('/api/analysis/:jobId', async (req, res) => {
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     ...(job.status === JOB_STATUS.COMPLETED && { results: job.results }),
-    ...(job.status === JOB_STATUS.FAILED && { error: job.error }),
+    ...(job.status === JOB_STATUS.FAILED && { error: job.error, analysisRunId: job.analysisData?.analysisRunId }),
   });
 });
 
@@ -633,8 +658,9 @@ app.get('/api/jobs', (req, res) => {
   })));
 });
 
-// Serve screenshots for the report viewer
+// Serve screenshots for the report viewer. Images only: data/ also holds raw analyses.
 app.use('/data', (req, res, next) => {
+  if (!/\.(png|jpe?g|webp)$/i.test(req.path)) return res.status(404).end();
   res.setHeader('Access-Control-Allow-Origin', '*');
   next();
 }, express.static(path.join(__dirname, 'data')));
@@ -772,7 +798,7 @@ async function runAnalysisPhase(jobId) {
   let customIndex = existingCount + 1;
   for (const screenshot of screenshots) {
     const storageUrl = screenshot.data?.storageUrl;
-    if (!storageUrl?.startsWith('http')) continue;
+    if (!isStorageUrl(storageUrl)) continue;
     if (screenshot.data?.filename && await fs.pathExists(path.join(desktopDir, screenshot.data.filename))) continue;
 
     const pageUrl = screenshot.url;
@@ -842,6 +868,8 @@ async function runAnalysisPhase(jobId) {
 
   const result = await analysis(analysisInput, onProgress);
   if (!result.success) throw new Error(result.error || 'Analysis failed');
+
+  await saveReport(job, result.reportData);
 
   const pageCount = [...new Set(screenshots.map(s => s.url))].length;
   updateJobStatus(jobId, JOB_STATUS.COMPLETED, {
