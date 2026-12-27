@@ -127,7 +127,7 @@ class LLMAnalyzer {
       const screenshots = [];
 
       for (const file of files) {
-        if (!/\.(png|jpg|jpeg)$/i.test(file)) continue;
+        if (!/\.(png|jpe?g|webp)$/i.test(file)) continue;
         const filePath = path.join(this.screenshotsDir, file);
         console.log(`📸 Processing screenshot: ${file}`);
         const sections = await prepareSectionsForLLM(filePath);

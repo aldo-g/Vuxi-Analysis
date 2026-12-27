@@ -3,6 +3,7 @@ const fs = require('fs-extra');
 const path = require('path');
 const sharp = require('sharp');
 const { ELEMENT_MAP_SUFFIX } = require('../screenshot/element-map');
+const { requestJSON, object } = require('../llm-analysis/request-json');
 
 const MAX_STEPS = 5;
 const SLICE_HEIGHT = 1000;
@@ -11,24 +12,26 @@ const MAX_BOX_HEIGHT = 900; // one screen: a taller box points at nothing in par
 const MAX_SLICES = 12;
 
 const string = { type: 'string' };
-const STEPS_SCHEMA = {
-  type: 'object',
-  properties: {
-    steps: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: { title: string, problem: string, fix: string, slice: { type: 'integer' }, element: string },
-        required: ['title', 'problem', 'fix', 'slice', 'element'],
-        additionalProperties: false,
-      },
-    },
-  },
-  required: ['steps'],
-  additionalProperties: false,
-};
+const STEP = { title: string, problem: string, fix: string, slice: { type: 'integer' }, element: string };
+const STEPS_SCHEMA = object({ steps: { type: 'array', items: object(STEP) } });
+// When the site was scanned before, the problems found then are checked again
+const RESCAN_SCHEMA = object({
+  previous: { type: 'array', items: object({ id: string, status: { type: 'string', enum: ['fixed', 'still_there', 'unclear'] }, reason: string }) },
+  steps: { type: 'array', items: object({ ...STEP, previous_id: string }) },
+});
 
-const getPrompt = page => `You are preparing a short visual walkthrough of the problems on a web page, for the site's owner.
+const getRescanPrompt = previous => `
+
+This page was checked before. These problems were found then:
+<previous_problems>
+${previous.map(item => `${item.id}. ${item.title}: ${item.problem}\nSuggested fix: ${item.fix}`).join('\n')}
+</previous_problems>
+
+Also return:
+- previous: every one of them, with a status and a reason of at most 15 words. "fixed" only if the slices show that it no longer applies. "still_there" if you can see it. Otherwise "unclear", as for problems on a phone or in an opened menu.
+- previous_id, for each step: the id of the previous problem it is the same as, or "none".`;
+
+const getPrompt = (page, previous) => `You are preparing a short visual walkthrough of the problems on a web page, for the site's owner.
 
 URL: ${page.url}
 
@@ -52,19 +55,23 @@ Rules:
 - Only choose an element if you can see the problem on it. A wrong element is worse than "none".
 - If something is buried, hard to notice or in the wrong order, choose that thing itself, not the area around it.
 - Merge issues that are about the same thing. Do not add new ones.
-- Plain text, no jargon, no severity labels.`;
+- Plain text, no jargon, no severity labels.${previous.length ? getRescanPrompt(previous) : ''}`;
 
 function toSteps(rawSteps, elements, imageHeight, sliceCount) {
-  return rawSteps.slice(0, MAX_STEPS).map(({ title, problem, fix, slice, element }) => {
+  return rawSteps.slice(0, MAX_STEPS).map(({ title, problem, fix, slice, element, previous_id }) => {
     const found = elements.find(item => item.id === element);
     const box = found ? { x: found.x, y: found.y, w: found.w, h: Math.min(found.h, imageHeight - found.y) } : null;
     const inSlice = slice >= 1 && slice <= sliceCount;
     // top: where to scroll to. null means the problem is about the page as a whole.
-    return { title, problem, fix, box, top: box ? box.y : inSlice ? (slice - 1) * SLICE_HEIGHT : null };
+    const step = { title, problem, fix, box, top: box ? box.y : inSlice ? (slice - 1) * SLICE_HEIGHT : null };
+    // What the element says now, where that is one piece of text
+    if (found?.text && /^(h[1-6]|p|a|button|label)$/.test(found.tag)) step.text = found.text;
+    if (previous_id && previous_id !== 'none') step.previousId = previous_id;
+    return step;
   });
 }
 
-async function buildWalkthrough(page, screenshotsDir, client, model) {
+async function buildWalkthrough(page, previous, screenshotsDir, client, model) {
   // shortcut: only the page's first screenshot (its default state) is used, extend if problems in opened menus matter
   const imagePath = path.join(screenshotsDir, page.screenshot);
   const { width, height } = await sharp(imagePath).metadata();
@@ -76,7 +83,7 @@ async function buildWalkthrough(page, screenshotsDir, client, model) {
     .filter(item => item.y < Math.min(height, sliceCount * SLICE_HEIGHT) && item.x + item.w <= width && item.h <= MAX_BOX_HEIGHT)
     .map((item, i) => ({ ...item, id: `e${i + 1}` }));
 
-  const content = [{ type: 'text', text: getPrompt(page) }];
+  const content = [{ type: 'text', text: getPrompt(page, previous) }];
   for (let i = 0; i < sliceCount; i++) {
     const top = i * SLICE_HEIGHT;
     const slice = await sharp(imagePath)
@@ -93,34 +100,39 @@ async function buildWalkthrough(page, screenshotsDir, client, model) {
     );
   }
 
-  const response = await client.messages.create({
-    model,
-    max_tokens: 16000,
-    messages: [{ role: 'user', content }],
-    output_config: { format: { type: 'json_schema', schema: STEPS_SCHEMA } },
-  });
-  if (response.stop_reason !== 'end_turn') throw new Error(`stopped early (${response.stop_reason})`);
-  const { steps } = JSON.parse(response.content.find(block => block.type === 'text').text);
-  return { image: page.screenshot, width, height, steps: toSteps(steps, elements, height, sliceCount) };
+  const { steps, previous: checks = [] } = await requestJSON(client, model, content, previous.length ? RESCAN_SCHEMA : STEPS_SCHEMA);
+  return { walkthrough: { image: page.screenshot, width, height, steps: toSteps(steps, elements, height, sliceCount) }, checks };
 }
 
-// Adds `walkthrough` to each page. The report is still complete without one, so a failure is only logged.
+/**
+ * Adds `walkthrough` to each page. The report is still complete without one, so a failure is only logged.
+ * Returns options.previousProblems, each with a status: fixed, still_there or unclear.
+ */
 async function addWalkthroughs(pages, screenshotsDir, options = {}) {
   const model = options.model || process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-6';
   const client = options.client || new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, maxRetries: 4 });
   const concurrency = 3;
+  const previousProblems = (options.previousProblems || []).map((problem, i) => ({ ...problem, id: `old${i + 1}`, status: 'unclear' }));
 
   for (let i = 0; i < pages.length; i += concurrency) {
     await Promise.all(pages.slice(i, i + concurrency).map(async page => {
-      if (!page.screenshot || !page.key_issues?.length) return;
+      const previous = previousProblems.filter(({ url }) => url === page.url);
+      if (!page.screenshot || !(page.key_issues?.length || previous.length)) return;
       try {
-        const walkthrough = await buildWalkthrough(page, screenshotsDir, client, model);
+        const { walkthrough, checks } = await buildWalkthrough(page, previous, screenshotsDir, client, model);
+        for (const problem of previous) {
+          const { status, reason } = checks.find(({ id }) => id === problem.id) || {};
+          // A step about it means it is still there, whatever the status says
+          problem.status = walkthrough.steps.some(({ previousId }) => previousId === problem.id) ? 'still_there' : status || 'unclear';
+          if (problem.status === status) problem.reason = reason;
+        }
         if (walkthrough.steps.length) page.walkthrough = walkthrough;
       } catch (error) {
         console.error(`     ❌ No walkthrough for ${page.url}: ${error.message}`);
       }
     }));
   }
+  return previousProblems;
 }
 
 module.exports = { addWalkthroughs };

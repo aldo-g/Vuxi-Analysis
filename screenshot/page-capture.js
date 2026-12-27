@@ -5,7 +5,7 @@ const fs = require('fs-extra');
 const path = require('path');
 const sharp = require('sharp');
 const { collectElements, ELEMENT_MAP_SUFFIX } = require('./element-map');
-const { dismissCookieConsent } = require('./cookie-consent');
+const { dismissCookies } = require('./cookie-consent');
 const { createStateFilename } = require('./utils');
 
 const MOBILE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
@@ -32,7 +32,7 @@ async function openPage(page, url, timeout) {
     throw new Error(`Failed to load page: HTTP ${response ? response.status() : 'unknown'}`);
   }
   await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
-  if (await page.evaluate(dismissCookieConsent)) await pause(500);
+  if (await dismissCookies(page)) await pause(500);
 
   // Scroll through once so lazy content loads, then give images a moment
   await page.evaluate(async maxHeight => {
@@ -51,7 +51,7 @@ async function openPage(page, url, timeout) {
   }, MAX_HEIGHT);
 
   // Some banners only appear after a delay
-  if (await page.evaluate(dismissCookieConsent)) await pause(500);
+  if (await dismissCookies(page)) await pause(500);
 }
 
 async function shoot(page, type, { fullPage = false } = {}) {
@@ -264,4 +264,4 @@ class PageCapture {
   }
 }
 
-module.exports = { PageCapture };
+module.exports = { PageCapture, openPage };

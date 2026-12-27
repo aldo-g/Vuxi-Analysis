@@ -1,8 +1,8 @@
 'use strict';
 
-// Runs inside the page (page.evaluate, or embedded by source in enhancer.js), so it must stay self-contained.
+// Runs inside the page (page.evaluate), so it must stay self-contained.
 // Accepts a cookie banner, or removes it if it has no accept button we recognise.
-// shortcut: English labels, no iframe or shadow DOM banners; extend when real sites need it.
+// shortcut: English labels, no shadow DOM banners; extend when real sites need it.
 function dismissCookieConsent() {
   const named = '[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[id*="gdpr" i],[class*="gdpr" i],[class*="cky-" i],[id*="onetrust" i]';
   const aboutCookies = /\b(cookies?|consent|gdpr)\b/i;
@@ -14,7 +14,10 @@ function dismissCookieConsent() {
   };
   // Holding the page's own content means it is a wrapper, not a banner
   const isBanner = el => el !== document.body && el !== document.documentElement && !el.querySelector('main, h1, nav');
+  // A small frame that talks about cookies is a banner as a whole
+  const cookieFrame = window !== window.top && document.body.innerText.length < 3000 && aboutCookies.test(document.body.innerText);
   const inBanner = el => {
+    if (cookieFrame) return true;
     for (let box = el.parentElement; box && isBanner(box); box = box.parentElement) {
       if (box.matches(named) || (box.textContent.length < 3000 && aboutCookies.test(box.textContent))) return true;
     }
@@ -45,4 +48,35 @@ function dismissCookieConsent() {
   return removed;
 }
 
-module.exports = { dismissCookieConsent };
+// The page's own banner, then banners that consent services load in a separate frame
+async function dismissCookies(page) {
+  let dismissed = await page.evaluate(dismissCookieConsent);
+  for (const frame of page.frames()) {
+    if (frame === page.mainFrame()) continue;
+    try {
+      const element = await frame.frameElement();
+      if (!await element.isVisible()) continue;
+      const aboutCookies = await frame.evaluate(() => document.body.innerText.length < 3000 && /\b(cookies?|consent|gdpr)\b/i.test(document.body.innerText));
+      if (!aboutCookies) continue;
+      if (await frame.evaluate(dismissCookieConsent)) {
+        dismissed = true;
+        continue;
+      }
+      // No accept button we recognise: take the frame away if it floats over the page
+      dismissed = await element.evaluate(el => {
+        for (let box = el; box && box !== document.body && !box.querySelector('main, h1, nav'); box = box.parentElement) {
+          if (/^(fixed|sticky)$/.test(getComputedStyle(box).position)) {
+            box.remove();
+            return true;
+          }
+        }
+        return false;
+      }) || dismissed;
+    } catch {
+      // The frame went away or never loaded
+    }
+  }
+  return dismissed;
+}
+
+module.exports = { dismissCookieConsent, dismissCookies };

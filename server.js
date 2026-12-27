@@ -161,6 +161,20 @@ async function saveReport(job, reportData, screenshots) {
       walkthrough.imageUrl = screenshots.find(s => s.data?.filename === walkthrough.image)?.data.storageUrl || null;
     }
   }
+  // Stored with the capture, so they are deleted with it. Repeat analyses must not overwrite each other's.
+  const folder = `job_${job.analysisData.captureJobId || job.id}`;
+  await Promise.all(reportData.visitor_tasks.flatMap(task => task.steps).map(async step => {
+    try {
+      const file = await fs.readFile(path.join(__dirname, 'data', `job_${job.id}`, 'visitor', step.image));
+      const bucket = supabase.storage.from('screenshots');
+      const storagePath = `${folder}/${job.id.slice(0, 8)}_${step.image}`;
+      const { error } = await bucket.upload(storagePath, file, { contentType: 'image/jpeg', upsert: true });
+      if (error) throw error;
+      step.imageUrl = bucket.getPublicUrl(storagePath).data.publicUrl;
+    } catch (error) {
+      console.warn(`☁️  Visitor step ${step.image} not saved: ${error.message}`);
+    }
+  }));
   await notifyFrontend(job, {
     status: 'completed',
     reportData,
@@ -193,7 +207,7 @@ const queue = createJobQueue({
 // ─── Error classification ─────────────────────────────────────────────────────
 
 function classifyError(msg = '') {
-  const m = msg.toLowerCase();
+  const m = msg.replace(/https?:\S+/gi, '').toLowerCase(); // an address may itself contain "bot" or "403"
   if (m.includes('403') || m.includes('forbidden') || m.includes('captcha') || m.includes('cloudflare') || m.includes('bot')) return 'bot_protection';
   if (m.includes('enotfound') || m.includes('getaddrinfo') || m.includes('dns')) return 'dns_error';
   if (m.includes('econnrefused') || m.includes('502') || m.includes('503') || m.includes('504')) return 'connection_error';
@@ -332,7 +346,7 @@ async function processJob(jobId) {
   const screenshotResult = await screenshotService.captureAll(urlResult.urls);
 
   if (!screenshotResult.success && (screenshotResult.successful?.length ?? 0) === 0) {
-    const err = new Error(`Screenshot capture failed: ${screenshotResult.error || 'all pages failed to load'}`);
+    const err = new Error(`Screenshot capture failed: ${screenshotResult.failed[0]?.error || 'all pages failed to load'}`);
     err.errorType = classifyError(err.message);
     throw err;
   }
@@ -360,6 +374,7 @@ async function processJob(jobId) {
     captureResults: {
       urls: urlResult.urls,
       screenshots,
+      failed: screenshotResult.failed,
       stats: screenshotResult.stats,
     },
   });
@@ -378,6 +393,7 @@ async function processJob(jobId) {
     targetAudience: analysisData.targetAudience || '',
     primaryGoal: analysisData.primaryGoal || '',
     industry: analysisData.industry || '',
+    websiteUrl: analysisData.websiteUrl,
     captureJobId: jobId,          // analysis reads screenshots from data/job_{captureJobId}/desktop/
     screenshotsDir: desktopDir,   // explicit path, no cross-service resolution needed
   };
@@ -739,7 +755,7 @@ async function runCapturePhase(jobId) {
   const screenshotResult = await screenshotService.captureAll(urlResult.urls);
 
   if (!screenshotResult.success && (screenshotResult.successful?.length ?? 0) === 0) {
-    const err = new Error(`Screenshot capture failed: ${screenshotResult.error || 'all pages failed'}`);
+    const err = new Error(`Screenshot capture failed: ${screenshotResult.failed[0]?.error || 'all pages failed'}`);
     err.errorType = classifyError(err.message);
     throw err;
   }
@@ -758,7 +774,7 @@ async function runCapturePhase(jobId) {
   }));
 
   updateJobStatus(jobId, JOB_STATUS.COMPLETED, {
-    captureResults: { urls: urlResult.urls, screenshots, stats: screenshotResult.stats },
+    captureResults: { urls: urlResult.urls, screenshots, failed: screenshotResult.failed, stats: screenshotResult.stats },
     progress: { stage: 'completed', percentage: 100, message: `Captured ${screenshots.length} screenshots` },
   });
 
@@ -820,7 +836,7 @@ async function runAnalysisPhase(jobId) {
   try {
     const diskFiles = await fs.readdir(desktopDir);
     for (const file of diskFiles) {
-      if (!/\.(png|jpg|jpeg)$/i.test(file)) continue;
+      if (!/\.(png|jpe?g|webp)$/i.test(file)) continue;
       if (!keptFilenames.has(file)) {
         await fs.remove(path.join(desktopDir, file));
         console.log(`🗑️  Removed stale screenshot from disk: ${file}`);
@@ -832,7 +848,7 @@ async function runAnalysisPhase(jobId) {
   let existingCount = 0;
   try {
     const existing = await fs.readdir(desktopDir);
-    existingCount = existing.filter(f => /\.(png|jpg|jpeg)$/i.test(f)).length;
+    existingCount = existing.filter(f => /\.(png|jpe?g|webp)$/i.test(f)).length;
   } catch (_) {}
 
   let customIndex = existingCount + 1;
@@ -893,6 +909,8 @@ async function runAnalysisPhase(jobId) {
     targetAudience: analysisData.targetAudience || '',
     primaryGoal: analysisData.primaryGoal || '',
     industry: analysisData.industry || '',
+    websiteUrl: analysisData.websiteUrl,
+    previousScan: analysisData.previousScan,
     captureJobId: jobId,
     screenshotsDir: desktopDir,
   };

@@ -10,7 +10,9 @@ const { LLMAnalyzer } = require('../llm-analysis/analyzer');
 const { addWalkthroughs } = require('../walkthrough');
 const sharp = require('sharp');
 const { chromium } = require('playwright');
-const { dismissCookieConsent } = require('../screenshot/cookie-consent');
+const { dismissCookieConsent, dismissCookies } = require('../screenshot/cookie-consent');
+const { runVisitorTasks } = require('../visitor-tasks');
+const { pickTopProblems } = require('../top-problems');
 const { ScreenshotService } = require('../screenshot');
 const { prepareSectionsForLLM } = require('../llm-analysis/utils');
 const http = require('http');
@@ -128,6 +130,7 @@ async function testWalkthrough() {
     assert.deepStrictEqual(mapped.steps.map(({ box, top }) => [box, top]), [
       [{ x: 100, y: 1200, w: 200, h: 40 }, 1200], [null, 2000], [null, null], [null, null], [null, 0], // at most 5
     ]);
+    assert.strictEqual(mapped.steps[0].text, 'Book a demo');
     assert.deepStrictEqual(uploaded.steps[0], { title: 't', problem: 'p', fix: 'f', box: null, top: 1000 });
     assert.strictEqual(broken, undefined);
   } finally {
@@ -175,8 +178,122 @@ async function testCookieConsent() {
     await load('<div id="b" class="cookie-bar" style="position:fixed">Cookies! <button>Einverstanden</button></div>');
     assert.strictEqual(await page.evaluate(dismissCookieConsent), true);
     assert.strictEqual(await page.$('#b'), null);
+
+    // Banners in a frame of their own; other frames are left alone
+    const frames = {
+      accept: '<p>We use cookies</p><button onclick="top.accepted = true">Accept all</button>',
+      foreign: '<p>Cookies</p><button>Einverstanden</button>',
+      form: '<p>Newsletter terms</p><button onclick="top.accepted = true">I agree</button>',
+    };
+    await page.route('**/frame/*', route => route.fulfill({ contentType: 'text/html', body: frames[route.request().url().split('/').pop()] }));
+    const loadFrame = (name, position) => load(`<div id="wrap" style="position:${position}"><iframe src="/frame/${name}" width="400" height="200"></iframe></div>`);
+    for (const [name, position, dismissed, accepted, kept] of [
+      ['accept', 'fixed', true, true, true], ['foreign', 'fixed', true, undefined, false],
+      ['foreign', 'static', false, undefined, true], ['form', 'fixed', false, undefined, true],
+    ]) {
+      await loadFrame(name, position);
+      assert.strictEqual(await dismissCookies(page), dismissed, name);
+      assert.strictEqual(await page.evaluate(() => window.accepted), accepted, name);
+      assert.strictEqual(Boolean(await page.$('#wrap')), kept, name);
+    }
   } finally {
     await browser.close();
+  }
+}
+
+async function testRescan() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vuxi-test-'));
+  try {
+    await sharp({ create: { width: 1440, height: 900, channels: 3, background: '#fff' } }).png().toFile(path.join(dir, 'a.png'));
+    await fs.writeJson(path.join(dir, 'a.png.elements.json'), [{ tag: 'a', text: 'Submit', x: 1, y: 1, w: 90, h: 30 }]);
+    const step = previous_id => ({ title: 't', problem: 'p', fix: 'f', slice: 1, element: 'e1', previous_id });
+    const client = { messages: { create: async ({ messages }) => {
+      assert(messages[0].content[0].text.includes('old2. Two: p') && !messages[0].content[0].text.includes('Elsewhere'));
+      return reply(JSON.stringify({
+        previous: [{ id: 'old1', status: 'fixed', reason: 'gone' }, { id: 'old2', status: 'fixed', reason: 'gone' }],
+        steps: [step('old2'), step('none')],
+      }));
+    } } };
+    const old = (title, url) => ({ title, url, problem: 'p', fix: 'f' });
+    const pages = [{ url: 'https://x.com', screenshot: 'a.png', key_issues: [] }];
+    const checked = await addWalkthroughs(pages, dir, {
+      client, previousProblems: [old('One', 'https://x.com'), old('Two', 'https://x.com'), old('Elsewhere', 'https://x.com/b')],
+    });
+    assert.deepStrictEqual(checked.map(({ status }) => status), ['fixed', 'still_there', 'unclear']);
+    assert.deepStrictEqual(pages[0].walkthrough.steps.map(({ previousId }) => previousId), ['old2', undefined]);
+    assert.strictEqual(pages[0].walkthrough.steps[0].text, 'Submit');
+
+    // The report leads with what matters most, using the page's own words for the current text
+    pages[0].title = 'Home';
+    const stuck = { goal: 'Find prices', outcome: 'stuck', summary: 's', fix: 'f', steps: [{ url: 'https://x.com/shop' }] };
+    const choice = (id, same_as, new_text) => ({ id, same_as, title: 't', problem: 'p', fix: 'f', new_text });
+    const problems = await pickTopProblems(pages, [{ ...stuck, outcome: 'done' }, stuck], {}, { client: { messages: { create: async () =>
+      reply(JSON.stringify({ problems: [choice('p1', ['p2'], 'x'), choice('p1', [], ''), choice('p9', [], ''), choice('p2', [], 'Book a visit')] })),
+    } } });
+    assert.deepStrictEqual(problems.map(({ source, rewording, also_on }) => [source, rewording, also_on]), [
+      [{ task: 1, url: 'https://x.com/shop' }, null, ['https://x.com']],
+      [{ step: 0, url: 'https://x.com' }, { from: 'Submit', to: 'Book a visit' }, []],
+    ]);
+  } finally {
+    await fs.remove(dir);
+  }
+}
+
+async function testVisitorTasks() {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    res.setHeader('Content-Type', 'text/html');
+    if (req.url === '/away') return res.writeHead(302, { Location: `http://localhost:${server.address().port}/elsewhere` }).end();
+    if (req.url === '/blank') return res.end('<body></body>');
+    res.end(req.url === '/plans' ? '<h1>Plans</h1><p>10 a month</p>' : `<h1>Shop</h1>
+      <input type="search" placeholder="Search"><a href="/plans" target="_blank">Plans</a>
+      <a href="https://other.example/pay">Pay elsewhere</a><a href="/away">Redirects</a><a href="mailto:a@b.c">Mail</a>
+      <button onclick="fetch('/order', { method: 'POST' })">Buy now</button>
+      <button onclick="new WebSocket('ws://' + location.host + '/socket')">Chat</button>
+      <form method="post" action="/signup"><input name="email"><input type="password"><button>Join</button></form>
+      <button onclick="document.forms[0].submit()">Quick join</button><a href="/blank">Blank</a>`);
+  });
+  server.on('upgrade', (req, socket) => { requests.push('socket'); socket.destroy(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vuxi-test-'));
+  try {
+    const prompts = [];
+    const visit = (moves, outcome = 'done') => runVisitorTasks({ url, outputDir, previousTasks: [{ goal: 'Find prices', success: 's', outcome: 'stuck' }] }, {
+      client: { messages: { create: async ({ messages }) => {
+        const prompt = messages[0].content[1].text;
+        prompts.push(prompt);
+        const label = moves.shift();
+        const element = label && prompt.match(new RegExp(`(e\\d+) .*"${label}"`))?.[1];
+        return reply(JSON.stringify({ thought: 't', action: label ? 'click' : 'finish', element: element || '', text: '', outcome: label ? 'not_finished' : outcome, summary: 's', fix: '' }));
+      } } },
+    });
+
+    const [task] = await visit(['Pay elsewhere', 'Redirects', 'Chat', 'Quick join', 'Plans']);
+    for (const hidden of ['Mail', 'Join"', 'email', 'password']) assert(!prompts[0].includes(`"${hidden}`), hidden);
+    assert.deepStrictEqual(task.steps.map(({ action }) => action), [
+      'Clicked “Pay elsewhere”, which leads to another website (other.example)',
+      'Clicked “Redirects”, which leads to another website (localhost)',
+      'Clicked “Chat”', 'Clicked “Quick join”, which would send a form, so we stopped there', 'Clicked “Plans”', 'Got there',
+    ]);
+    assert.strictEqual(task.steps.at(-1).url, `${url}plans`); // opened here although the link asks for a new tab
+    assert.deepStrictEqual([task.outcome, task.previousOutcome], ['done', 'stuck']);
+    assert(task.steps[0].box.w > 8 && await fs.pathExists(path.join(outputDir, task.steps[0].image)));
+
+    // Gives up after the last move; not reported when our own limits may be the cause
+    const [lost] = await visit([...Array(8).fill('Nothing'), undefined], 'stuck'); // the first uses every move, the second gives up at once
+    assert.deepStrictEqual([lost.outcome, lost.steps.length], ['stuck', 1]);
+    assert(prompts.some(prompt => prompt.includes('you must finish now')));
+    assert.strictEqual((await visit([undefined, 'Plans'], 'stuck'))[0].outcome, 'stuck');
+    assert.deepStrictEqual(await visit(['Buy now'], 'stuck'), []);
+    // A blank screen is not the site's fault
+    assert.deepStrictEqual(await visit(['Blank'], 'stuck'), []);
+    assert.deepStrictEqual(await visit([], 'blocked'), []);
+    assert(requests.every(request => request.startsWith('GET')), requests.join());
+  } finally {
+    server.close();
+    await fs.remove(outputDir);
   }
 }
 
@@ -223,9 +340,10 @@ async function testPageCapture() {
 
 (async () => {
   await testQueue();
-  await testPageCapture();
-  await testCookieConsent();
+  // These wait on browsers and don't touch each other
+  await Promise.all([testPageCapture(), testCookieConsent(), testVisitorTasks()]);
   await testWalkthrough();
+  await testRescan();
   await testFormatter();
   await testAnalyzer();
   console.log('✅ All pipeline unit checks passed');

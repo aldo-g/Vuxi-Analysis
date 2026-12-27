@@ -6,9 +6,11 @@ const { LLMAnalysisService } = require('./llm-analysis');
 const { FormattingService } = require('./formatting');
 const { HTMLReportService } = require('./html-report');
 const { addWalkthroughs } = require('./walkthrough');
+const { runVisitorTasks } = require('./visitor-tasks');
+const { pickTopProblems } = require('./top-problems');
 
 async function analysis(data, onProgress) {
-  const { urls: rawUrls, organizationName, organizationType, organizationPurpose, targetAudience, primaryGoal, industry, captureJobId } = data;
+  const { urls: rawUrls, organizationName, organizationType, organizationPurpose, targetAudience, primaryGoal, industry, captureJobId, websiteUrl, previousScan } = data;
   // urls may be omitted when screenshots are pre-selected (runAnalysisPhase with user-edited list)
   const urls = rawUrls && rawUrls.length > 0 ? rawUrls : null;
   const notify = onProgress || (() => {});
@@ -53,7 +55,8 @@ async function analysis(data, onProgress) {
   // Run LLM analysis pointing at the correct job screenshot directory.
   // Don't pass specificUrls — the disk has already been reconciled to only
   // contain the user-selected screenshots, so analyze everything on disk.
-  notify('llm_analysis', 45, `Analyzing screenshots with AI...`);
+  notify('llm_analysis', 45, `Analyzing screenshots and trying the site as a visitor...`);
+  const about = { organizationName, primaryGoal: primaryGoal || organizationPurpose, targetAudience };
   const llmService = new LLMAnalysisService({
     screenshotsDir,
     lighthouseDir: path.join(analysisDataDir, 'lighthouse', 'trimmed'),
@@ -65,7 +68,16 @@ async function analysis(data, onProgress) {
     primary_goal: primaryGoal || '',
     industry: industry || '',
   });
-  const llmResult = await llmService.analyze();
+  // After Lighthouse, whose timings a second browser would spoil
+  const [llmResult, visitorTasks] = await Promise.all([
+    llmService.analyze(),
+    /^https?:/i.test(websiteUrl || '') ? runVisitorTasks({
+      url: websiteUrl,
+      outputDir: path.join(analysisDataDir, 'visitor'),
+      previousTasks: previousScan?.tasks,
+      ...about,
+    }) : [],
+  ]);
   
   if (!llmResult.success) {
     return { success: false, error: llmResult.error, lighthouse: lighthouseResult };
@@ -85,7 +97,8 @@ async function analysis(data, onProgress) {
 
   notify('formatting', 82, 'Preparing the walkthrough...');
   const structuredPath = path.join(analysisDataDir, 'analysis', 'structured-analysis.json');
-  await addWalkthroughs(formattingResult.data.page_analyses, screenshotsDir);
+  const checkedProblems = await addWalkthroughs(formattingResult.data.page_analyses, screenshotsDir, { previousProblems: previousScan?.problems });
+  const topProblems = await pickTopProblems(formattingResult.data.page_analyses, visitorTasks, about);
   await require('fs-extra').writeJson(structuredPath, formattingResult.data, { spaces: 2 });
 
   // Generate report
@@ -95,6 +108,10 @@ async function analysis(data, onProgress) {
     screenshotsDir
   });
   const htmlResult = await htmlService.generateTemporaryFromFile(structuredPath);
+  if (htmlResult.success) {
+    Object.assign(htmlResult.reportData, { top_problems: topProblems, visitor_tasks: visitorTasks });
+    if (previousScan) htmlResult.reportData.changes = { previousReportId: previousScan.reportId, problems: checkedProblems };
+  }
   
   return {
     success: htmlResult.success,
