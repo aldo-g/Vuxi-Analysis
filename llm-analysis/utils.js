@@ -84,123 +84,47 @@ function validateStructuredData(data) {
   return data;
 }
 
+const SECTION_HEIGHT = 1000;
+const MAX_SECTIONS = 12;
+const PHONE_WIDTH = 500; // screenshots narrower than this are phone views
+const PHONE_COLUMNS = 4;
+const PHONE_COLUMN_HEIGHT = 1200;
+
 /**
- * Prepares an image for LLM analysis, resizing and compressing as needed
+ * Cuts a full-page screenshot into readable images. The API shrinks one very tall image until its text is lost.
+ * Phone views become columns side by side, as they are narrow.
  * @param {string} imagePath - Path to the image file
- * @returns {Promise<Object>} Image data formatted for LLM
+ * @returns {Promise<Array<{data: string, mediaType: string, note: string}>>}
  */
-async function prepareImageForLLM(imagePath) {
-  try {
-    // First, get image dimensions
-    const metadata = await sharp(imagePath).metadata();
-    const { width, height } = metadata;
-    
-    console.log(`  📏 Image dimensions: ${width}x${height} (${path.basename(imagePath)})`);
-    
-    // Claude's limits
-    const maxDimension = 8000;
-    const maxFileSize = 5 * 1024 * 1024; // 5MB in bytes
-    
-    let processedBuffer;
-    let format = 'jpeg'; // We'll use JPEG for better compression
-    let quality = 85; // Starting quality
-    let resizeAttempts = 0;
-    const maxResizeAttempts = 3;
-    
-    // First pass: resize if needed
-    let currentWidth = width;
-    let currentHeight = height;
-    
-    if (width > maxDimension || height > maxDimension) {
-      console.log(`  ↩️  Resizing image to fit within ${maxDimension}px limit...`);
-      
-      // Calculate new dimensions while maintaining aspect ratio
-      if (width > height) {
-        currentWidth = maxDimension;
-        currentHeight = Math.round((height / width) * maxDimension);
-      } else {
-        currentHeight = maxDimension;
-        currentWidth = Math.round((width / height) * maxDimension);
-      }
-      
-      console.log(`  📐 New dimensions: ${currentWidth}x${currentHeight}`);
+async function prepareSectionsForLLM(imagePath) {
+  const original = await sharp(imagePath).metadata();
+  const phone = original.width <= PHONE_WIDTH;
+  const width = Math.min(original.width, 1440);
+  const source = width === original.width ? imagePath : await sharp(imagePath).resize({ width }).png().toBuffer();
+  const height = width === original.width ? original.height : (await sharp(source).metadata()).height;
+  const cut = (top, tall) => sharp(source).extract({ left: 0, top, width, height: Math.min(tall, height - top) });
+  const image = async (picture, note) => ({ data: (await picture.jpeg({ quality: 80 }).toBuffer()).toString('base64'), mediaType: 'image/jpeg', note });
+
+  if (phone && height > PHONE_COLUMN_HEIGHT) {
+    const tops = [...Array(Math.min(PHONE_COLUMNS * 2, Math.ceil(height / PHONE_COLUMN_HEIGHT))).keys()].map(i => i * PHONE_COLUMN_HEIGHT);
+    const sheets = [];
+    for (let i = 0; i < tops.length; i += PHONE_COLUMNS) {
+      const columns = await Promise.all(tops.slice(i, i + PHONE_COLUMNS).map(async (top, column) => ({
+        input: await cut(top, PHONE_COLUMN_HEIGHT).png().toBuffer(), left: column * (width + 20), top: 0,
+      })));
+      const sheet = sharp({ create: { width: columns.length * (width + 20) - 20, height: PHONE_COLUMN_HEIGHT, channels: 3, background: '#808080' } });
+      sheets.push(await image(sheet.composite(columns), 'one page cut into columns, read left to right'));
     }
-    
-    // Keep trying to reduce file size until it's under 5MB
-    while (resizeAttempts < maxResizeAttempts) {
-      // Process the image with current settings
-      const sharpInstance = sharp(imagePath)
-        .resize(currentWidth, currentHeight, {
-          kernel: sharp.kernel.lanczos3,
-          withoutEnlargement: true
-        });
-      
-      // Apply format and quality
-      if (format === 'jpeg') {
-        sharpInstance.jpeg({ quality, progressive: true });
-      } else {
-        sharpInstance.png({ compressionLevel: 9, progressive: true });
-      }
-      
-      processedBuffer = await sharpInstance.toBuffer();
-      const bufferSize = processedBuffer.length;
-      
-      console.log(`  💾 File size: ${(bufferSize / 1024 / 1024).toFixed(2)}MB (quality: ${quality}, format: ${format})`);
-      
-      if (bufferSize <= maxFileSize) {
-        console.log(`  ✅ File size within limit`);
-        break;
-      }
-      
-      resizeAttempts++;
-      
-      // If still too large, try different compression strategies
-      if (resizeAttempts < maxResizeAttempts) {
-        if (quality > 60) {
-          // First, reduce quality
-          quality -= 15;
-          console.log(`  🔻 Reducing quality to ${quality}%`);
-        } else if (format === 'jpeg' && currentWidth > 600) {
-          // Then reduce dimensions more aggressively
-          currentWidth = Math.round(currentWidth * 0.8);
-          currentHeight = Math.round(currentHeight * 0.8);
-          quality = 85; // Reset quality for smaller image
-          console.log(`  📏 Further reducing dimensions to ${currentWidth}x${currentHeight}`);
-        } else {
-          // Last resort: switch to PNG with high compression
-          format = 'png';
-          quality = 100; // PNG doesn't use quality param
-          console.log(`  🔄 Switching to PNG format with maximum compression`);
-        }
-      }
-    }
-    
-    if (processedBuffer.length > maxFileSize) {
-      console.warn(`  ⚠️  Warning: Could not reduce image size below 5MB limit. Final size: ${(processedBuffer.length / 1024 / 1024).toFixed(2)}MB`);
-      console.warn(`  ⚠️  This image may be rejected by the API`);
-    }
-    
-    // Convert to base64
-    const base64Data = processedBuffer.toString('base64');
-    
-    // Use the format we ended up with
-    const mediaType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
-    
-    return {
-      data: base64Data,
-      mediaType: mediaType,
-      filename: path.basename(imagePath),
-      originalSize: metadata.size,
-      processedSize: processedBuffer.length,
-      dimensions: {
-        original: { width, height },
-        processed: { width: currentWidth, height: currentHeight }
-      }
-    };
-  } catch (error) {
-    console.error(`Error preparing image ${imagePath}:`, error);
-    throw error;
+    if (tops.length * PHONE_COLUMN_HEIGHT < height) sheets.at(-1).note += '; the page continues below';
+    return sheets;
   }
+
+  // A little over one section isn't worth cutting
+  if (height <= SECTION_HEIGHT * 1.4) return [await image(sharp(source), '')];
+  const count = Math.min(MAX_SECTIONS, Math.ceil(height / SECTION_HEIGHT));
+  const more = count * SECTION_HEIGHT < height ? '; the page continues below the last section' : '';
+  return Promise.all([...Array(count).keys()].map(i =>
+    image(cut(i * SECTION_HEIGHT, SECTION_HEIGHT), `section ${i + 1} of ${count}, top to bottom${more}`)));
 }
 
 /**
@@ -389,7 +313,7 @@ function extractPageSuggestions(pageAnalysis) {
 }
 
 module.exports = {
-  prepareImageForLLM,
+  prepareSectionsForLLM,
   processAnalysisResults,
   calculateAverageScores,
   extractKeyFindings,

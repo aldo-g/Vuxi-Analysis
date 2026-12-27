@@ -6,7 +6,7 @@ const { SECTIONS, PAGE_SCHEMA, SUMMARY_SCHEMA } = require('./schemas');
 
 class Formatter {
   constructor(options = {}) {
-    this.model = options.model || process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5';
+    this.model = options.model || process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-6';
     this.concurrency = options.concurrency || 4;
     this.prompts = getFormattingPrompts(options.orgContext || {
       org_name: 'the organization',
@@ -22,7 +22,7 @@ class Formatter {
   async requestJSON(prompt, schema) {
     const response = await this.client.messages.create({
       model: this.model,
-      max_tokens: 8000,
+      max_tokens: 16000,
       messages: [{ role: 'user', content: prompt }],
       output_config: { format: { type: 'json_schema', schema } },
     });
@@ -92,6 +92,7 @@ class Formatter {
       key_issues: parsed.key_issues.slice(0, 8),
       recommendations: parsed.recommendations.slice(0, 8),
       url: pageAnalysis.url,
+      screenshot: pageAnalysis.screenshots?.[0],
       original_analysis: pageAnalysis.analysis,
     };
   }

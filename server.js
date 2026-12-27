@@ -12,7 +12,8 @@ require('dotenv').config();
 
 // Capture pipeline modules (merged from vuxi-capture)
 const { URLDiscoveryService } = require('./url-discovery');
-const { EnhancedScreenshotService } = require('./screenshot/enhanced-integration');
+const { ScreenshotService } = require('./screenshot');
+const { ELEMENT_MAP_SUFFIX } = require('./screenshot/element-map');
 
 // Analysis pipeline modules
 const { analysis } = require('./index');
@@ -152,8 +153,14 @@ async function notifyFrontend(job, payload) {
 }
 
 // Must finish before the job is marked completed, so clients can open the saved report
-async function saveReport(job, reportData) {
+async function saveReport(job, reportData, screenshots) {
   delete reportData.screenshots; // base64 copies, already in Supabase Storage
+  // Files can be renamed when downloaded for analysis, so give the walkthrough the stored image
+  for (const { walkthrough } of reportData.page_analyses) {
+    if (walkthrough) {
+      walkthrough.imageUrl = screenshots.find(s => s.data?.filename === walkthrough.image)?.data.storageUrl || null;
+    }
+  }
   await notifyFrontend(job, {
     status: 'completed',
     reportData,
@@ -214,32 +221,18 @@ async function uploadScreenshotsToSupabase(jobId, successful) {
         .from('screenshots')
         .getPublicUrl(storagePath);
 
+      if (entry.elements?.length) {
+        const { error: mapError } = await supabase.storage
+          .from('screenshots')
+          .upload(storagePath + ELEMENT_MAP_SUFFIX, JSON.stringify(entry.elements), { contentType: 'application/json', upsert: true });
+        if (mapError) console.warn(`☁️  Element positions not saved for ${entry.filename}: ${mapError.message}`);
+      }
+
       results.push({ ...entry, storageUrl: publicUrl });
       console.log(`☁️  Uploaded ${entry.filename}`);
     } catch (err) {
       console.error(`☁️  Failed to upload ${entry.filename}:`, err.message);
       results.push({ ...entry, storageUrl: null });
-    }
-
-    // Upload interaction screenshots too
-    for (const interaction of (entry.interactions || [])) {
-      if (interaction.status !== 'captured' || !interaction.path) continue;
-      const absPath = path.join(path.dirname(entry.outputPath), path.basename(interaction.path));
-      const interactionStoragePath = `job_${jobId}/${path.basename(interaction.path)}`;
-      try {
-        const buf = await fs.readFile(absPath);
-        const { error } = await supabase.storage
-          .from('screenshots')
-          .upload(interactionStoragePath, buf, { contentType: 'image/png', upsert: true });
-        if (!error) {
-          const { data: { publicUrl } } = supabase.storage
-            .from('screenshots')
-            .getPublicUrl(interactionStoragePath);
-          interaction.storageUrl = publicUrl;
-        }
-      } catch (err) {
-        console.error(`☁️  Failed to upload interaction screenshot:`, err.message);
-      }
     }
   }
 
@@ -327,19 +320,13 @@ async function processJob(jobId) {
     progress: { stage: 'screenshot_capture', percentage: 30, message: `Capturing screenshots for ${urlResult.urls.length} URLs...` }
   });
 
-  const screenshotService = new EnhancedScreenshotService({
+  const screenshotService = new ScreenshotService({
     outputDir,
     concurrent: analysisData.options?.concurrency || 4,
     timeout: analysisData.options?.timeout || 30000,
-    viewport: { width: 1440, height: 900 },
     enableInteractiveCapture: analysisData.options?.captureInteractive !== false,
-    maxInteractions: analysisData.options?.maxInteractions || 30,
-    maxScreenshotsPerPage: analysisData.options?.maxScreenshotsPerPage || 15,
-    interactionDelay: analysisData.options?.interactionDelay || 800,
-    changeDetectionTimeout: analysisData.options?.changeDetectionTimeout || 2000,
-    maxInteractionsPerType: analysisData.options?.maxInteractionsPerType || 3,
-    prioritizeNavigation: analysisData.options?.prioritizeNavigation !== false,
-    skipSocialElements: analysisData.options?.skipSocialElements !== false,
+    maxInteractions: analysisData.options?.maxInteractions,
+    maxScreenshotsPerPage: analysisData.options?.maxScreenshotsPerPage,
   });
 
   const screenshotResult = await screenshotService.captureAll(urlResult.urls);
@@ -414,7 +401,7 @@ async function processJob(jobId) {
     throw new Error(result.error || 'Analysis failed');
   }
 
-  await saveReport(job, result.reportData);
+  await saveReport(job, result.reportData, screenshots);
 
   updateJobStatus(jobId, JOB_STATUS.COMPLETED, {
     results: {
@@ -740,19 +727,13 @@ async function runCapturePhase(jobId) {
     progress: { stage: 'screenshot_capture', percentage: 50, message: `Capturing screenshots for ${urlResult.urls.length} URLs...` },
   });
 
-  const screenshotService = new EnhancedScreenshotService({
+  const screenshotService = new ScreenshotService({
     outputDir,
     concurrent: analysisData.options?.concurrency || 4,
     timeout: analysisData.options?.timeout || 30000,
-    viewport: { width: 1440, height: 900 },
     enableInteractiveCapture: analysisData.options?.captureInteractive !== false,
-    maxInteractions: analysisData.options?.maxInteractions || 30,
-    maxScreenshotsPerPage: analysisData.options?.maxScreenshotsPerPage || 15,
-    interactionDelay: analysisData.options?.interactionDelay || 800,
-    changeDetectionTimeout: analysisData.options?.changeDetectionTimeout || 2000,
-    maxInteractionsPerType: analysisData.options?.maxInteractionsPerType || 3,
-    prioritizeNavigation: analysisData.options?.prioritizeNavigation !== false,
-    skipSocialElements: analysisData.options?.skipSocialElements !== false,
+    maxInteractions: analysisData.options?.maxInteractions,
+    maxScreenshotsPerPage: analysisData.options?.maxScreenshotsPerPage,
   });
 
   const screenshotResult = await screenshotService.captureAll(urlResult.urls);
@@ -789,7 +770,7 @@ async function runCapturePhase(jobId) {
 async function recapturePage(jobId, url, captureJobId) {
   const outputDir = path.join(__dirname, 'data', `job_${jobId}`);
   try {
-    const { successful, failed } = await new EnhancedScreenshotService({ outputDir, timeout: 30000 }).captureAll([url]);
+    const { successful, failed } = await new ScreenshotService({ outputDir, timeout: 30000 }).captureAll([url]);
     if (!successful.length) throw new Error(failed[0]?.error.split('\n')[0] || 'Page could not be captured');
 
     // Stored with the original capture, under new names so the old images aren't overwritten
@@ -861,13 +842,15 @@ async function runAnalysisPhase(jobId) {
     if (screenshot.data?.filename && await fs.pathExists(path.join(desktopDir, screenshot.data.filename))) continue;
 
     const pageUrl = screenshot.url;
+    // The end of a captured file's name says what it shows (phone, opened menu): the analysis reads it
+    const state = screenshot.data?.filename?.match(/_\d{2}_\w+(?=\.png$)/)?.[0] || '';
     let localFilename;
     try {
       const urlObj = new URL(pageUrl);
       const host = urlObj.hostname.replace(/^www\./, '');
       const pathPart = urlObj.pathname.split('/').filter(Boolean).slice(0, 3).join('-').replace(/[^a-z0-9-]/gi, '-');
       const ext = path.extname(storageUrl.split('?')[0]) || '.png';
-      localFilename = `${String(customIndex).padStart(3, '0')}_${host.replace(/[^a-z0-9.-]/gi, '-')}${pathPart ? `_${pathPart}` : ''}${ext}`;
+      localFilename = `${String(customIndex).padStart(3, '0')}_${host.replace(/[^a-z0-9.-]/gi, '-')}${pathPart ? `_${pathPart}` : ''}${state}${ext}`;
     } catch (_) {
       localFilename = `${String(customIndex).padStart(3, '0')}_custom.png`;
     }
@@ -876,6 +859,8 @@ async function runAnalysisPhase(jobId) {
     try {
       await fs.ensureDir(desktopDir);
       await downloadFile(storageUrl, destPath);
+      // Uploaded screenshots have no element positions
+      await downloadFile(storageUrl + ELEMENT_MAP_SUFFIX, destPath + ELEMENT_MAP_SUFFIX).catch(() => {});
       if (!screenshot.data) screenshot.data = {};
       screenshot.data.filename = localFilename;
       screenshot.data.path = `desktop/${localFilename}`;
@@ -928,7 +913,7 @@ async function runAnalysisPhase(jobId) {
   const result = await analysis(analysisInput, onProgress);
   if (!result.success) throw new Error(result.error || 'Analysis failed');
 
-  await saveReport(job, result.reportData);
+  await saveReport(job, result.reportData, screenshots);
 
   const pageCount = [...new Set(screenshots.map(s => s.url))].length;
   updateJobStatus(jobId, JOB_STATUS.COMPLETED, {

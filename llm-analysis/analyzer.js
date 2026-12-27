@@ -7,7 +7,7 @@ let OpenAI;
 
 const fs = require('fs-extra');
 const path = require('path');
-const { prepareImageForLLM } = require('./utils');
+const { prepareSectionsForLLM } = require('./utils');
 const { getAnalysisPrompt } = require('./prompts/analysis-prompt');
 const { getTechnicalPrompt } = require('./prompts/technical-prompt');
 
@@ -22,12 +22,28 @@ function normalizeUrl(rawUrl) {
   }
 }
 
+// What a screenshot shows, from the name the capture gave it
+function describeScreenshot(filename, index) {
+  const [, phone, opened] = filename.match(/_\d{2}_(mobile_?)?(?:open_(.*))?\.\w+$/) || [];
+  const device = phone ? 'On a phone' : 'On a desktop';
+  if (opened !== undefined) return `${device}, one screen, after opening "${opened.replace(/_/g, ' ').trim() || 'an unlabelled control'}"`;
+  if (phone) return 'On a phone, default state';
+  if (index === 0) return 'Baseline (page default state)';
+  return `Interaction ${index}: ${filename.replace(/^.*_\d{2}_interaction_\d+_/, '').replace(/_/g, ' ').replace('.png', '')}`;
+}
+
+// The screenshots in order, each as one or more labelled images
+const labelledImages = screenshots => screenshots.flatMap(({ filename, sections }, i) => sections.map(section => ({
+  ...section,
+  label: `[Screenshot ${i + 1} of ${screenshots.length}: ${describeScreenshot(filename, i)}${section.note && ` - ${section.note}`}]`,
+})));
+
 const textOf = response => response.content.find(block => block.type === 'text').text;
 
 class LLMAnalyzer {
   constructor(options = {}) {
     this.provider = options.provider || 'anthropic';
-    this.model = options.model || process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5';
+    this.model = options.model || process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-6';
     this.concurrency = options.concurrency || 3;
     this.screenshotsDir = options.screenshotsDir;
     this.lighthouseDir = options.lighthouseDir;
@@ -114,7 +130,7 @@ class LLMAnalyzer {
         if (!/\.(png|jpg|jpeg)$/i.test(file)) continue;
         const filePath = path.join(this.screenshotsDir, file);
         console.log(`📸 Processing screenshot: ${file}`);
-        const imageData = await prepareImageForLLM(filePath);
+        const sections = await prepareSectionsForLLM(filePath);
 
         // Use URL map first, fall back to filename-based extraction
         const url = normalizeUrl(urlMap[file] || this.extractUrlFromFilename(file));
@@ -122,7 +138,7 @@ class LLMAnalyzer {
         screenshots.push({
           filename: file,
           path: filePath,
-          imageData: imageData,
+          sections,
           url
         });
       }
@@ -313,6 +329,7 @@ class LLMAnalyzer {
       lighthouse: lighthouseData,
       context: this.orgContext,
       screenshotCount: screenshots.length,
+      hasPhoneView: screenshots.some(({ filename }) => /_\d{2}_mobile/.test(filename)),
     });
 
     if (this.provider === 'anthropic') {
@@ -320,25 +337,14 @@ class LLMAnalyzer {
         // Build the content array: text prompt followed by one image block per screenshot
         const contentBlocks = [{ type: 'text', text: prompt }];
 
-        screenshots.forEach((screenshot, i) => {
-          const label = screenshots.length > 1
-            ? (i === 0 ? 'Baseline (page default state)' : `Interaction ${i}: ${screenshot.filename.replace(/^.*_\d{2}_interaction_\d+_/, '').replace(/_/g, ' ').replace('.png', '')}`)
-            : 'Page screenshot';
-
-          contentBlocks.push({ type: 'text', text: `\n[Image ${i + 1} of ${screenshots.length}: ${label}]` });
-          contentBlocks.push({
-            type: 'image',
-            source: {
-              type: 'base64',
-              media_type: screenshot.imageData.mediaType,
-              data: screenshot.imageData.data
-            }
-          });
-        });
+        for (const { label, mediaType, data } of labelledImages(screenshots)) {
+          contentBlocks.push({ type: 'text', text: `\n${label}` });
+          contentBlocks.push({ type: 'image', source: { type: 'base64', media_type: mediaType, data } });
+        }
 
         const response = await this.client.messages.create({
           model: this.model,
-          max_tokens: 8000,
+          max_tokens: 16000,
           messages: [{ role: 'user', content: contentBlocks }]
         });
 
@@ -361,17 +367,10 @@ class LLMAnalyzer {
       try {
         const contentBlocks = [{ type: 'text', text: prompt }];
 
-        screenshots.forEach((screenshot, i) => {
-          const label = screenshots.length > 1
-            ? (i === 0 ? 'Baseline (page default state)' : `Interaction ${i}`)
-            : 'Page screenshot';
-
-          contentBlocks.push({ type: 'text', text: `\n[Image ${i + 1} of ${screenshots.length}: ${label}]` });
-          contentBlocks.push({
-            type: 'image_url',
-            image_url: { url: `data:${screenshot.imageData.mediaType};base64,${screenshot.imageData.data}` }
-          });
-        });
+        for (const { label, mediaType, data } of labelledImages(screenshots)) {
+          contentBlocks.push({ type: 'text', text: `\n${label}` });
+          contentBlocks.push({ type: 'image_url', image_url: { url: `data:${mediaType};base64,${data}` } });
+        }
 
         const response = await this.client.chat.completions.create({
           model: this.model,
@@ -407,7 +406,7 @@ class LLMAnalyzer {
     if (this.provider === 'anthropic') {
       const response = await this.client.messages.create({
         model: this.model,
-        max_tokens: 6000,
+        max_tokens: 16000,
         messages: [
           {
             role: 'user',
@@ -474,7 +473,7 @@ Strategic improvements for future consideration.`;
     if (this.provider === 'anthropic') {
       const response = await this.client.messages.create({
         model: this.model,
-        max_tokens: 6000,
+        max_tokens: 16000,
         messages: [
           {
             role: 'user',

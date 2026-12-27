@@ -5,6 +5,7 @@ const { LighthouseService } = require('./lighthouse');
 const { LLMAnalysisService } = require('./llm-analysis');
 const { FormattingService } = require('./formatting');
 const { HTMLReportService } = require('./html-report');
+const { addWalkthroughs } = require('./walkthrough');
 
 async function analysis(data, onProgress) {
   const { urls: rawUrls, organizationName, organizationType, organizationPurpose, targetAudience, primaryGoal, industry, captureJobId } = data;
@@ -82,13 +83,18 @@ async function analysis(data, onProgress) {
     return { success: false, error: formattingResult.error, lighthouse: lighthouseResult, llmAnalysis: llmResult };
   }
 
+  notify('formatting', 82, 'Preparing the walkthrough...');
+  const structuredPath = path.join(analysisDataDir, 'analysis', 'structured-analysis.json');
+  await addWalkthroughs(formattingResult.data.page_analyses, screenshotsDir);
+  await require('fs-extra').writeJson(structuredPath, formattingResult.data, { spaces: 2 });
+
   // Generate report
   notify('report_generation', 90, 'Generating report...');
   const htmlService = new HTMLReportService({
     outputDir: path.join(analysisDataDir, 'reports'),
     screenshotsDir
   });
-  const htmlResult = await htmlService.generateTemporaryFromFile(path.join(analysisDataDir, 'analysis', 'structured-analysis.json'));
+  const htmlResult = await htmlService.generateTemporaryFromFile(structuredPath);
   
   return {
     success: htmlResult.success,

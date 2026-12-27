@@ -35,6 +35,13 @@ function createFilename(url, index) {
   }
 }
 
+// Name of one state of a page, e.g. 001_x.com_index_01_open_products.png
+function createStateFilename(url, index, screenshotIndex, type) {
+  const base = createFilename(url, index).replace('.png', '');
+  const safeType = type.replace(/[^a-zA-Z0-9]/g, '_').substring(0, 20);
+  return `${base}_${screenshotIndex.toString().padStart(2, '0')}_${safeType}.png`;
+}
+
 /**
  * Sanitizes a string to be safe for filenames
  * @param {string} str - String to sanitize
@@ -94,6 +101,7 @@ function extractDomain(url) {
 
 module.exports = {
   createFilename,
+  createStateFilename,
   sanitizeFilename,
   formatDuration,
   isValidUrl,

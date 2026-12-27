@@ -78,11 +78,17 @@ function getExampleSection() {
   `;
 }
 
-function getCaptureContext(screenshotCount) {
+const PHONE_CONTEXT = `
+    Screenshots labelled "On a phone" show the same page at 390px wide. Judge that layout too: text size, tap targets,
+    what is pushed far down, what is hidden or cut off. Say "on a phone" for problems found only there.
+    `;
+
+function getCaptureContext(screenshotCount, hasPhoneView) {
   if (!screenshotCount || screenshotCount <= 1) {
     return `
     CAPTURE CONTEXT:
-    You are viewing a single screenshot of this page in its default loaded state.
+    You are viewing a single screenshot of this page in its default loaded state. If it is long it is cut into
+    consecutive sections: the cuts are ours, not part of the design.
     Be aware that content may exist behind tabs, accordions, dropdowns, modals, or other interactive elements
     that are not visible in this view. Do not penalise content that is intentionally hidden behind interactions —
     focus your analysis on what is visible and the discoverability of hidden content.
@@ -92,26 +98,27 @@ function getCaptureContext(screenshotCount) {
   return `
     CAPTURE CONTEXT — IMPORTANT:
     You are viewing ${screenshotCount} screenshots of the SAME page. These represent:
-    - Image 1: The page in its default loaded state (baseline)
-    - Images 2–${screenshotCount}: The page after specific interactive elements were triggered
-      (e.g. dropdowns expanded, modals opened, tabs clicked, accordions revealed)
+    - Screenshot 1: The page in its default loaded state (baseline)
+    - Later screenshots: the page after an interactive element was triggered (e.g. a dropdown, dialog, tab
+      or accordion), or the page on a phone. The label before each image says which.
+    A long page is cut into consecutive sections: the cuts are ours, not part of the design.
 
     This is a PARTIAL view of the page's content. The capture tool systematically triggered
     interactive elements one at a time to reveal hidden content — but there may be additional
     content, sections, or functionality not captured in these screenshots.
 
     When analysing:
-    - Treat all ${screenshotCount} images together as a composite picture of one page
+    - Treat all of them together as a composite picture of one page
     - Do NOT penalise the page for content that appears in later screenshots but not the baseline —
       this is expected behaviour for progressive disclosure patterns
     - DO evaluate whether hidden content is sufficiently discoverable and whether the interaction
       patterns make sense for the user's journey
     - Note when important content appears to be hidden behind interactions that users may miss
     - Avoid drawing conclusions about content completeness from the baseline screenshot alone
-    `;
+    ${hasPhoneView ? PHONE_CONTEXT : ''}`;
 }
 
-function createAnalysisPrompt(pageType, context, sections, screenshotCount) {
+function createAnalysisPrompt(pageType, context, sections, screenshotCount, hasPhoneView) {
   const today = new Date().toISOString().split('T')[0];
   let prompt = `Today's date is ${today}. You are a UX/UI expert analyzing a ${pageType} for ${context.org_name || 'this organization'}.
 
@@ -121,7 +128,7 @@ function createAnalysisPrompt(pageType, context, sections, screenshotCount) {
     - Target audience: ${context.target_audience || 'unspecified'}
     ${context.org_purpose ? `- Additional context: ${context.org_purpose}` : ''}
 
-    ${getCaptureContext(screenshotCount)}
+    ${getCaptureContext(screenshotCount, hasPhoneView)}
 
     ${getScoringDefinitions()}
 
@@ -348,7 +355,7 @@ function getAnalysisPrompt(type, data) {
         }
       ];
 
-      let pagePrompt = createAnalysisPrompt(`${data.page_type || 'webpage'}`, context, pageSections, data.screenshotCount);
+      let pagePrompt = createAnalysisPrompt(`${data.page_type || 'webpage'}`, context, pageSections, data.screenshotCount, data.hasPhoneView);
       
       pagePrompt += `
       URL: ${data.url}

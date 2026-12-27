@@ -4,7 +4,7 @@ const { Formatter } = require('./formatter');
 
 class FormattingService {
   constructor(options = {}) {
-    this.model = options.model || 'claude-sonnet-4-5';
+    this.model = options.model || process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-6';
     this.inputPath = options.inputPath || './data/analysis/analysis.json';
     this.outputPath = options.outputPath || './data/analysis/structured-analysis.json';
     
