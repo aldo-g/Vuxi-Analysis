@@ -555,6 +555,34 @@ app.post('/api/capture', async (req, res) => {
   res.json({ jobId, status: JOB_STATUS.PENDING });
 });
 
+// POST /api/capture/single — recaptures one page of an existing capture, polled like any capture job
+app.post('/api/capture/single', async (req, res) => {
+  const { url, jobId: captureJobId } = req.body || {};
+  if (!url || !/^[\w-]+$/.test(captureJobId || '')) {
+    return res.status(400).json({ error: 'url and a valid jobId are required' });
+  }
+  if (queue.isFull()) {
+    return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' });
+  }
+
+  const jobId = uuidv4();
+  const job = {
+    id: jobId,
+    status: JOB_STATUS.PENDING,
+    analysisData: { websiteUrl: url },
+    progress: { stage: 'initializing', percentage: 0, message: 'Starting capture...' },
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  jobs.set(jobId, job);
+  await persistJob(job);
+
+  queue.add(jobId, () => recapturePage(jobId, url, captureJobId));
+
+  res.json({ jobId, status: JOB_STATUS.PENDING });
+});
+
 // GET /api/capture/:jobId
 app.get('/api/capture/:jobId', async (req, res) => {
   const job = jobs.get(req.params.jobId) || await loadJob(req.params.jobId);
@@ -754,6 +782,37 @@ async function runCapturePhase(jobId) {
   });
 
   console.log(`✅ Capture phase complete for job ${jobId.slice(0, 8)}`);
+}
+
+// ─── Single-page recapture ────────────────────────────────────────────────────
+
+async function recapturePage(jobId, url, captureJobId) {
+  const outputDir = path.join(__dirname, 'data', `job_${jobId}`);
+  try {
+    const { successful, failed } = await new EnhancedScreenshotService({ outputDir, timeout: 30000 }).captureAll([url]);
+    if (!successful.length) throw new Error(failed[0]?.error.split('\n')[0] || 'Page could not be captured');
+
+    // Stored with the original capture, under new names so the old images aren't overwritten
+    const uploaded = await uploadScreenshotsToSupabase(
+      captureJobId,
+      successful.map(entry => ({ ...entry, filename: `recapture-${jobId.slice(0, 8)}_${entry.filename}` }))
+    );
+    if (uploaded.some(entry => !entry.storageUrl)) throw new Error('The new screenshots could not be saved');
+
+    updateJobStatus(jobId, JOB_STATUS.COMPLETED, {
+      captureResults: {
+        screenshots: uploaded.map(({ filename, storageUrl, timestamp }) => ({
+          url,
+          success: true,
+          data: { url, filename, path: `desktop/${filename}`, storageUrl, timestamp },
+        })),
+      },
+      progress: { stage: 'completed', percentage: 100, message: `Captured ${uploaded.length} screenshots` },
+    });
+  } finally {
+    // The analysis phase downloads them from storage
+    await fs.remove(outputDir);
+  }
 }
 
 // ─── Analysis-only phase (used by legacy /api/analysis flow after capture) ────
