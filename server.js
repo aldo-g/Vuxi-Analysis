@@ -20,7 +20,8 @@ const { createImageStore } = require('./image-store');
 
 // Analysis pipeline modules
 const { analysis } = require('./index');
-const { createJobQueue } = require('./job-queue');
+const { createJobQueue, limitOptions } = require('./job-queue');
+const { resolvePublic } = require('./safe-proxy');
 
 const app = express();
 const PORT = process.env.PIPELINE_PORT || 3001;
@@ -111,7 +112,6 @@ async function loadJob(jobId) {
     job.status = JOB_STATUS.FAILED;
     job.error = 'The service restarted while this job was running. Please try again.';
   }
-  jobs.set(jobId, job);
   return job;
 }
 
@@ -221,6 +221,11 @@ async function saveReport(job, reportData, screenshots) {
   await notifyFrontend(job, {
     status: 'completed',
     reportData,
+    // The frontend already knows the pages of a capture it asked for
+    ...(!job.analysisData.captureJobId && {
+      captureJobId: job.id,
+      pages: screenshots.map(({ url, data }) => ({ url, filename: data.filename, storageUrl: data.storageUrl })),
+    }),
     overallScore: reportData.overall_summary?.overall_score ?? null,
   });
 }
@@ -246,6 +251,59 @@ const queue = createJobQueue({
   }),
   onFail: failJob,
 });
+
+// ─── Restarts and cleanup ─────────────────────────────────────────────────────
+
+// analysisData.resume names how to run a job again. Without it (a login we no longer have, a recapture) it can't be.
+const RESUME = {
+  capture: job => runCapturePhase(job.id),
+  analysis: job => runAnalysisPhase(job.id).finally(() => forgetPrivateJob(job)),
+  pipeline: job => processJob(job.id),
+};
+const RESUME_MS = 6 * 60 * 60 * 1000; // after this the frontend has refunded the credit
+
+/** Starts the jobs that a restart interrupted again, once each. Must finish before clients can ask about them. */
+async function resumeJobs() {
+  const { data, error } = await supabase
+    .from('AnalysisJob')
+    .select('*')
+    .not('status', 'in', `(${[...PERSIST_STATUSES].join()})`)
+    .gt('updatedAt', new Date(Date.now() - RESUME_MS).toISOString())
+    .order('createdAt');
+  if (error) throw new Error(error.message);
+
+  for (const { id, createdAt, analysisData } of data) {
+    const run = RESUME[analysisData?.resume];
+    const job = { id, createdAt, status: JOB_STATUS.PENDING, analysisData: analysisData || {} };
+    jobs.set(id, job);
+    // A second interruption may be the job's own doing
+    if (!run || job.analysisData.resumed) {
+      await failJob(id, new Error('The service restarted while this job was running. Please try again.')).catch(err => console.error(err.message));
+      continue;
+    }
+    job._captureOnly = analysisData.resume === 'capture';
+    job.analysisData.resumed = true;
+    await persistJob(job);
+    console.log(`🔁 Resuming job ${id.slice(0, 8)}`);
+    queue.add(id, () => run(job));
+  }
+}
+
+const KEEP_FINISHED_MS = 24 * 60 * 60 * 1000;
+
+// Reports and their images are in the database and in storage by then
+async function removeFinishedJobs() {
+  for (const job of jobs.values()) {
+    if (!PERSIST_STATUSES.has(job.status) || Date.now() - Date.parse(job.updatedAt) < KEEP_FINISHED_MS) continue;
+    jobs.delete(job.id);
+    await fs.remove(jobDir(job.id));
+  }
+}
+
+async function startDueRescans() {
+  const response = await fetch(`${FRONTEND_URL}/api/rescans`, { method: 'POST', headers: { 'x-pipeline-secret': PIPELINE_SECRET } });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+}
 
 // ─── Error classification ─────────────────────────────────────────────────────
 
@@ -327,6 +385,7 @@ async function processJob(jobId) {
   const desktopDir = path.join(outputDir, 'desktop');
 
   await fs.ensureDir(desktopDir);
+  await resolvePublic(new URL(analysisData.websiteUrl).hostname);
 
   // ── Phase 1: URL Discovery ──────────────────────────────────────────────────
 
@@ -428,6 +487,7 @@ async function processJob(jobId) {
     primaryGoal: analysisData.primaryGoal || '',
     industry: analysisData.industry || '',
     websiteUrl: analysisData.websiteUrl,
+    previousScan: analysisData.previousScan,
     captureJobId: jobId,          // analysis reads screenshots from data/job_{captureJobId}/desktop/
     screenshotsDir: desktopDir,   // explicit path, no cross-service resolution needed
   };
@@ -519,7 +579,7 @@ app.post('/api/pipeline', async (req, res) => {
     const job = {
       id: jobId,
       status: JOB_STATUS.PENDING,
-      analysisData,
+      analysisData: { ...analysisData, options: limitOptions(analysisData.options), resume: 'pipeline' },
       progress: { stage: 'initializing', percentage: 0, message: 'Starting pipeline...' },
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -564,7 +624,7 @@ app.get('/api/pipeline/:jobId', async (req, res) => {
 
 // POST /api/capture — starts the pipeline, returns captureJobId = jobId
 app.post('/api/capture', async (req, res) => {
-  const { baseUrl, options = {}, login } = req.body || {};
+  const { baseUrl, options, login } = req.body || {};
   if (!baseUrl) return res.status(400).json({ error: 'baseUrl is required' });
   if (login && !['loginUrl', 'username', 'password'].every(key => login[key] && typeof login[key] === 'string')) {
     return res.status(400).json({ error: 'login needs a loginUrl, username and password' });
@@ -580,7 +640,7 @@ app.post('/api/capture', async (req, res) => {
   const job = {
     id: jobId,
     status: JOB_STATUS.PENDING,
-    analysisData: { websiteUrl: baseUrl, options },
+    analysisData: { websiteUrl: baseUrl, options: limitOptions(options), ...(!login && { resume: 'capture' }) },
     progress: { stage: 'initializing', percentage: 0, message: 'Starting capture...' },
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -673,7 +733,7 @@ app.post('/api/analysis', async (req, res) => {
     if (captureJob && captureJob._captureOnly) {
       // Upgrade the capture job to a full analysis job
       captureJob._captureOnly = false;
-      captureJob.analysisData = { ...captureJob.analysisData, ...analysisData, captureJobId };
+      captureJob.analysisData = { ...captureJob.analysisData, ...analysisData, captureJobId, resume: 'analysis', resumed: false };
       // Leave 'completed' (from the capture) before the client starts polling for the analysis
       updateJobStatus(captureJobId, JOB_STATUS.PENDING, {
         progress: { stage: 'initializing', percentage: 0, message: 'Starting analysis...' },
@@ -691,7 +751,7 @@ app.post('/api/analysis', async (req, res) => {
     const job = {
       id: jobId,
       status: JOB_STATUS.PENDING,
-      analysisData: { ...analysisData, captureJobId },
+      analysisData: { ...analysisData, options: limitOptions(analysisData.options), captureJobId, resume: hasScreenshots ? 'analysis' : 'pipeline' },
       ...(hasScreenshots && { captureResults: { screenshots: analysisData.screenshots } }),
       progress: { stage: 'initializing', percentage: 0, message: 'Starting analysis...' },
       createdAt: new Date().toISOString(),
@@ -763,6 +823,7 @@ async function runCapturePhase(jobId) {
   const outputDir = path.join(__dirname, 'data', `job_${jobId}`);
   const desktopDir = path.join(outputDir, 'desktop');
   await fs.ensureDir(desktopDir);
+  await resolvePublic(new URL(analysisData.websiteUrl).hostname);
 
   if (job.login) {
     updateJobStatus(jobId, JOB_STATUS.RUNNING, { progress: { stage: 'login', percentage: 5, message: 'Logging in...' } });
@@ -1048,9 +1109,20 @@ app.use((err, req, res, next) => {
 
 // ─── Start ────────────────────────────────────────────────────────────────────
 
-removeLeftovers().catch(err => console.error('Could not remove old private scans:', err.message));
+const HOUR = 60 * 60 * 1000;
 
-app.listen(PORT, () => {
+async function start() {
+  await removeLeftovers().catch(err => console.error('Could not remove old private scans:', err.message));
+  setInterval(() => removeFinishedJobs().catch(err => console.error('Could not remove finished jobs:', err.message)), HOUR);
+  // A developer's copy shares the database, so it must not take over the live service's jobs
+  if (process.env.NODE_ENV === 'production') {
+    await resumeJobs().catch(err => console.error('Could not resume jobs:', err.message));
+    setInterval(() => startDueRescans().catch(err => console.error('Could not start re-scans:', err.message)), HOUR);
+  }
+  app.listen(PORT, onListening);
+}
+
+function onListening() {
   console.log(`🚀 Vuxi Pipeline Service running on port ${PORT}`);
   if (!process.env.ANTHROPIC_API_KEY) {
     console.warn('⚠️  WARNING: ANTHROPIC_API_KEY not set');
@@ -1058,6 +1130,8 @@ app.listen(PORT, () => {
   if (!process.env.SUPABASE_URL) {
     console.warn('⚠️  WARNING: SUPABASE_URL not set');
   }
-});
+}
+
+start();
 
 module.exports = app;

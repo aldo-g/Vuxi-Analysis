@@ -8,6 +8,7 @@ const { collectElements, ELEMENT_MAP_SUFFIX } = require('./element-map');
 const { dismissCookies } = require('./cookie-consent');
 const { createStateFilename, userAgent } = require('./utils');
 const { openSession, askedToLogIn } = require('../login');
+const { proxyArgs } = require('../safe-proxy');
 
 const MOBILE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
 const MAX_STATES = 6; // opened menus, tabs etc. per page: each one is an image the AI has to read
@@ -196,10 +197,10 @@ class PageCapture {
 
   // Pages are captured concurrently, so they share one launch
   browser() {
-    this.launching ??= chromium.launch({
+    this.launching ??= proxyArgs().then(proxy => chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
-    });
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', ...proxy],
+    }));
     return this.launching;
   }
 

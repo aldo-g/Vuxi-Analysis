@@ -41,6 +41,9 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
+# Lets server.js resume interrupted jobs and start monthly re-scans
+ENV NODE_ENV=production
+
 # Tell Puppeteer to use the system Chromium instead of downloading its own
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium

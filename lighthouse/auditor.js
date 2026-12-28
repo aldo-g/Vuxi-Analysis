@@ -2,6 +2,7 @@ const puppeteer = require('puppeteer');
 const fs = require('fs-extra');
 const path = require('path');
 const { createFilename } = require('./utils');
+const { proxyArgs } = require('../safe-proxy');
 const { trimReport } = require('./report-trimmer');
 const lighthouseConfig = require('./config/lighthouse-config');
 
@@ -46,7 +47,8 @@ class LighthouseAuditor {
           '--disable-backgrounding-occluded-windows',
           '--disable-renderer-backgrounding',
           '--disable-extensions',
-          '--no-first-run'
+          '--no-first-run',
+          ...await proxyArgs()
         ],
         timeout: this.timeout
       };

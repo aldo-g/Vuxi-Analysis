@@ -7,6 +7,7 @@ const { openPage } = require('../screenshot/page-capture');
 const { dismissCookies } = require('../screenshot/cookie-consent');
 const { isRead, isRisky, isRiskyLabel } = require('../login');
 const { requestJSON, object } = require('../llm-analysis/request-json');
+const { proxyArgs } = require('../safe-proxy');
 
 const MAX_TASKS = 3;
 const MAX_STEPS = 8;
@@ -276,7 +277,7 @@ async function runVisitorTasks({ url, outputDir, previousTasks = [], session, ..
     await fs.emptyDir(outputDir);
     browser = await chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', ...await proxyArgs()],
     });
     // The same tasks as last time, so that the two reports can be compared
     let tasks = previousTasks.map(({ goal, success, outcome }) => ({ goal, success, previousOutcome: outcome }));

@@ -9,6 +9,7 @@ const {
   applyUrlDiversityFilters
 } = require('./utils');
 const { openSession, isRiskyLabel, isRiskyUrl } = require('../login');
+const { proxyArgs } = require('../safe-proxy');
 
 // The scan allows two minutes for finding pages
 const SESSION_CLICKING_MS = 50000;
@@ -310,7 +311,7 @@ class URLCrawler {
     const browser = await chromium.launch({
       headless: true,
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
-      args: ['--no-sandbox', '--disable-setuid-sandbox']
+      args: ['--no-sandbox', '--disable-setuid-sandbox', ...await proxyArgs()]
     });
 
     try {

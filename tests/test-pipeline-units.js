@@ -1,9 +1,11 @@
 // Fast checks that need no network or API key: node tests/test-pipeline-units.js
+process.env.ALLOW_PRIVATE_ADDRESSES = '1'; // the tests scan a local server
 const assert = require('assert');
 const fs = require('fs-extra');
 const os = require('os');
 const path = require('path');
-const { createJobQueue } = require('../job-queue');
+const { createJobQueue, limitOptions } = require('../job-queue');
+const { proxyArgs, resolvePublic } = require('../safe-proxy');
 const { Formatter } = require('../formatting/formatter');
 const { SECTIONS } = require('../formatting/schemas');
 const { LLMAnalyzer } = require('../llm-analysis/analyzer');
@@ -242,6 +244,39 @@ async function testRescan() {
   }
 }
 
+function testLimitOptions() {
+  const none = { fastMode: undefined, captureInteractive: undefined };
+  assert.deepStrictEqual(limitOptions({ maxPages: 5000, concurrency: '3', timeout: -1, maxInteractions: 'x', outputDir: '/' }), { ...none, maxPages: 20, concurrency: 3 });
+  assert.deepStrictEqual(limitOptions(undefined), none);
+}
+
+async function testPrivateAddresses() {
+  const requests = [];
+  const server = http.createServer((req, res) => { requests.push(req.url); res.end('secret'); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined, args: await proxyArgs() });
+  try {
+    const page = await browser.newPage();
+    const open = async url => (await page.goto(url).catch(() => null))?.status() ?? 'refused';
+    assert.strictEqual(await open(`http://127.0.0.1:${port}/allowed`), 200);
+
+    delete process.env.ALLOW_PRIVATE_ADDRESSES;
+    for (const host of ['127.0.0.1', 'localhost', '10.1.2.3', '169.254.169.254', '[::1]', '[::ffff:127.0.0.1]', '[fd00::1]', '2130706433', '0.0.0.0']) {
+      await assert.rejects(resolvePublic(new URL(`http://${host}`).hostname), /not publicly/, host);
+    }
+    assert.strictEqual(await resolvePublic('8.8.8.8'), '8.8.8.8');
+    assert.strictEqual(await open(`http://127.0.0.1:${port}/a`), 502);
+    assert.strictEqual(await open(`http://localhost:${port}/b`), 502);
+    assert.strictEqual(await open(`https://127.0.0.1:${port}/c`), 'refused');
+    assert.deepStrictEqual(requests.filter(url => url !== '/favicon.ico'), ['/allowed']);
+  } finally {
+    process.env.ALLOW_PRIVATE_ADDRESSES = '1';
+    await browser.close();
+    server.close();
+  }
+}
+
 async function testVisitorTasks() {
   const requests = [];
   const server = http.createServer((req, res) => {
@@ -457,6 +492,8 @@ async function testImageStore() {
 
 (async () => {
   await testQueue();
+  testLimitOptions();
+  await testPrivateAddresses();
   await testImageStore();
   // These wait on browsers and don't touch each other
   await Promise.all([testPageCapture(), testCookieConsent(), testVisitorTasks(), testLogin()]);

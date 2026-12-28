@@ -1,6 +1,7 @@
 const { chromium } = require('playwright');
 const { dismissCookies } = require('../screenshot/cookie-consent');
 const { userAgent } = require('../screenshot/utils');
+const { proxyArgs } = require('../safe-proxy');
 
 // Labels and addresses that would end the login or change something
 const LEAVES = /(^|[^a-z])(log|sign)[-_ ]?(out|off)/i;
@@ -143,7 +144,7 @@ async function fillIn(page, { loginUrl, username, password }) {
 async function logIn(login) {
   const browser = await chromium.launch({
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu', ...await proxyArgs()],
   });
   let page;
   try {
