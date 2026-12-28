@@ -6,7 +6,8 @@ const path = require('path');
 const sharp = require('sharp');
 const { collectElements, ELEMENT_MAP_SUFFIX } = require('./element-map');
 const { dismissCookies } = require('./cookie-consent');
-const { createStateFilename } = require('./utils');
+const { createStateFilename, userAgent } = require('./utils');
+const { openSession, askedToLogIn } = require('../login');
 
 const MOBILE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
 const MAX_STATES = 6; // opened menus, tabs etc. per page: each one is an image the AI has to read
@@ -187,6 +188,7 @@ class PageCapture {
     this.timeout = options.timeout || 45000;
     this.interactive = options.enableInteractiveCapture !== false;
     this.maxStates = Math.min(options.maxInteractions ?? MAX_STATES, options.maxScreenshotsPerPage ?? MAX_STATES, MAX_STATES);
+    this.session = options.session; // set when the site was logged in to
     this.screenshotsDir = path.join(outputDir, 'desktop');
     this.launching = null;
     fs.ensureDirSync(this.screenshotsDir);
@@ -209,18 +211,20 @@ class PageCapture {
 
   async captureDevice(url, contextOptions, { baseline, ...exploring }) {
     const browser = await this.browser();
-    const version = browser.version().split('.')[0];
-    const platform = contextOptions.isMobile ? 'Linux; Android 10; K' : 'Windows NT 10.0; Win64; x64';
-    const context = await browser.newContext({
+    const options = {
       ...contextOptions,
-      userAgent: `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version}.0.0.0 ${contextOptions.isMobile ? 'Mobile ' : ''}Safari/537.36`,
+      userAgent: userAgent(browser, contextOptions.isMobile),
       reducedMotion: 'reduce',
       colorScheme: 'light',
-    });
+    };
+    const context = await (this.session ? openSession(browser, this.session, options) : browser.newContext(options));
     try {
       const page = await context.newPage();
       context.on('page', popup => popup.close().catch(() => {}));
-      const reopen = () => openPage(page, url, this.timeout);
+      const reopen = async () => {
+        await openPage(page, url, this.timeout);
+        if (this.session && await askedToLogIn(page, url)) throw new Error('The site asked to log in again');
+      };
       await reopen();
       const shots = [await shoot(page, baseline, { fullPage: true })];
       if (this.interactive && exploring.limit > 0) {

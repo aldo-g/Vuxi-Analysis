@@ -17,6 +17,7 @@ class URLDiscoveryService {
     this.fastMode = options.fastMode !== false;
     this.outputDir = options.outputDir || './data';
     this.excludePatterns = options.excludePatterns || [];
+    this.session = options.session;
     
     // Enhanced diversity options
     this.enableDiversityFilters = options.enableDiversityFilters !== false;
@@ -44,6 +45,7 @@ class URLDiscoveryService {
         concurrency: this.concurrency,
         fastMode: this.fastMode,
         excludePatterns: this.excludePatterns,
+        session: this.session,
         
         // Pass diversity options to crawler
         enableDiversityFilters: this.enableDiversityFilters,

@@ -99,7 +99,14 @@ function extractDomain(url) {
   }
 }
 
+// Without "Headless", which some sites turn away. The same in every step, as a login may be tied to it.
+function userAgent(browser, isMobile = false) {
+  const platform = isMobile ? 'Linux; Android 10; K' : 'Windows NT 10.0; Win64; x64';
+  return `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${browser.version().split('.')[0]}.0.0.0 ${isMobile ? 'Mobile ' : ''}Safari/537.36`;
+}
+
 module.exports = {
+  userAgent,
   createFilename,
   createStateFilename,
   sanitizeFilename,

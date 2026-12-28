@@ -10,7 +10,7 @@ const { runVisitorTasks } = require('./visitor-tasks');
 const { pickTopProblems } = require('./top-problems');
 
 async function analysis(data, onProgress) {
-  const { urls: rawUrls, organizationName, organizationType, organizationPurpose, targetAudience, primaryGoal, industry, captureJobId, websiteUrl, previousScan } = data;
+  const { urls: rawUrls, organizationName, organizationType, organizationPurpose, targetAudience, primaryGoal, industry, captureJobId, websiteUrl, previousScan, session } = data;
   // urls may be omitted when screenshots are pre-selected (runAnalysisPhase with user-edited list)
   const urls = rawUrls && rawUrls.length > 0 ? rawUrls : null;
   const notify = onProgress || (() => {});
@@ -72,9 +72,11 @@ async function analysis(data, onProgress) {
   const [llmResult, visitorTasks] = await Promise.all([
     llmService.analyze(),
     /^https?:/i.test(websiteUrl || '') ? runVisitorTasks({
-      url: websiteUrl,
+      url: session?.url || websiteUrl,
+      session,
       outputDir: path.join(analysisDataDir, 'visitor'),
-      previousTasks: previousScan?.tasks,
+      // Someone logged in wants other things than a new visitor
+      previousTasks: Boolean(previousScan?.loggedIn) === Boolean(session) ? previousScan?.tasks : undefined,
       ...about,
     }) : [],
   ]);
@@ -109,7 +111,7 @@ async function analysis(data, onProgress) {
   });
   const htmlResult = await htmlService.generateTemporaryFromFile(structuredPath);
   if (htmlResult.success) {
-    Object.assign(htmlResult.reportData, { top_problems: topProblems, visitor_tasks: visitorTasks });
+    Object.assign(htmlResult.reportData, { top_problems: topProblems, visitor_tasks: visitorTasks, logged_in: Boolean(session) });
     if (previousScan) htmlResult.reportData.changes = { previousReportId: previousScan.reportId, problems: checkedProblems };
   }
   

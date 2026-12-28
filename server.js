@@ -12,8 +12,11 @@ require('dotenv').config();
 
 // Capture pipeline modules (merged from vuxi-capture)
 const { URLDiscoveryService } = require('./url-discovery');
+const { createDeduplicationKey, normalizeUrl } = require('./url-discovery/utils');
 const { ScreenshotService } = require('./screenshot');
 const { ELEMENT_MAP_SUFFIX } = require('./screenshot/element-map');
+const { logIn } = require('./login');
+const { createImageStore } = require('./image-store');
 
 // Analysis pipeline modules
 const { analysis } = require('./index');
@@ -47,6 +50,7 @@ const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
+const images = createImageStore(supabase, process.env.SUPABASE_URL);
 
 // ─── Job state ────────────────────────────────────────────────────────────────
 
@@ -126,6 +130,49 @@ function updateJobStatus(jobId, status, updates = {}) {
   if (PERSIST_STATUSES.has(status)) persistJob(job);
 }
 
+// ─── Scans behind a login ─────────────────────────────────────────────────────
+
+// job.login (the password) and job.session (what keeps us logged in) live only in memory, never in the database.
+// Local copies of a private scan carry this file, so that /data doesn't serve them.
+const PRIVATE_MARKER = '.private';
+const SESSION_MS = 2 * 60 * 60 * 1000; // time to review the screenshots before starting the analysis
+const jobDir = jobId => path.join(__dirname, 'data', `job_${jobId}`);
+
+async function markPrivate(job) {
+  job.isPrivate = true;
+  await fs.outputFile(path.join(jobDir(job.id), PRIVATE_MARKER), '');
+}
+
+async function forgetPrivateJob(job) {
+  delete job.login;
+  delete job.session;
+  if (job.isPrivate) await fs.remove(jobDir(job.id));
+}
+
+// Those of an earlier run of this service can't be finished any more
+async function removeLeftovers() {
+  const folders = await fs.readdir(path.join(__dirname, 'data')).catch(() => []);
+  for (const folder of folders) {
+    const dir = path.join(__dirname, 'data', folder);
+    if (/^job_/.test(folder) && await fs.pathExists(path.join(dir, PRIVATE_MARKER))) await fs.remove(dir);
+  }
+}
+
+async function startSession(job) {
+  const { login } = job;
+  delete job.login;
+  await images.ensurePrivateBucket();
+  await markPrivate(job);
+  try {
+    job.session = await logIn(login);
+  } catch (err) {
+    if (err.image) {
+      job.loginImage = await images.upload(`job_${job.id}/login.png`, err.image, 'image/png', true).catch(() => null);
+    }
+    throw err;
+  }
+}
+
 // ─── Reporting back to the frontend ───────────────────────────────────────────
 
 // The frontend owns the database record for a run: it saves the report, emails the
@@ -166,11 +213,7 @@ async function saveReport(job, reportData, screenshots) {
   await Promise.all(reportData.visitor_tasks.flatMap(task => task.steps).map(async step => {
     try {
       const file = await fs.readFile(path.join(__dirname, 'data', `job_${job.id}`, 'visitor', step.image));
-      const bucket = supabase.storage.from('screenshots');
-      const storagePath = `${folder}/${job.id.slice(0, 8)}_${step.image}`;
-      const { error } = await bucket.upload(storagePath, file, { contentType: 'image/jpeg', upsert: true });
-      if (error) throw error;
-      step.imageUrl = bucket.getPublicUrl(storagePath).data.publicUrl;
+      step.imageUrl = await images.upload(`${folder}/${job.id.slice(0, 8)}_${step.image}`, file, 'image/jpeg', job.isPrivate);
     } catch (error) {
       console.warn(`☁️  Visitor step ${step.image} not saved: ${error.message}`);
     }
@@ -218,7 +261,7 @@ function classifyError(msg = '') {
 
 // ─── Supabase Storage upload ──────────────────────────────────────────────────
 
-async function uploadScreenshotsToSupabase(jobId, successful) {
+async function uploadScreenshotsToSupabase(jobId, successful, isPrivate = false) {
   console.log(`☁️  Uploading ${successful.length} screenshots to Supabase...`);
   const results = [];
 
@@ -226,23 +269,14 @@ async function uploadScreenshotsToSupabase(jobId, successful) {
     const storagePath = `job_${jobId}/${entry.filename}`;
     try {
       const fileBuffer = entry.buffer || await fs.readFile(entry.outputPath);
-      const { error } = await supabase.storage
-        .from('screenshots')
-        .upload(storagePath, fileBuffer, { contentType: 'image/png', upsert: true });
-      if (error) throw error;
-
-      const { data: { publicUrl } } = supabase.storage
-        .from('screenshots')
-        .getPublicUrl(storagePath);
+      const storageUrl = await images.upload(storagePath, fileBuffer, 'image/png', isPrivate);
 
       if (entry.elements?.length) {
-        const { error: mapError } = await supabase.storage
-          .from('screenshots')
-          .upload(storagePath + ELEMENT_MAP_SUFFIX, JSON.stringify(entry.elements), { contentType: 'application/json', upsert: true });
-        if (mapError) console.warn(`☁️  Element positions not saved for ${entry.filename}: ${mapError.message}`);
+        await images.upload(storagePath + ELEMENT_MAP_SUFFIX, JSON.stringify(entry.elements), 'application/json', isPrivate)
+          .catch(mapError => console.warn(`☁️  Element positions not saved for ${entry.filename}: ${mapError.message}`));
       }
 
-      results.push({ ...entry, storageUrl: publicUrl });
+      results.push({ ...entry, storageUrl });
       console.log(`☁️  Uploaded ${entry.filename}`);
     } catch (err) {
       console.error(`☁️  Failed to upload ${entry.filename}:`, err.message);
@@ -530,8 +564,11 @@ app.get('/api/pipeline/:jobId', async (req, res) => {
 
 // POST /api/capture — starts the pipeline, returns captureJobId = jobId
 app.post('/api/capture', async (req, res) => {
-  const { baseUrl, options = {} } = req.body || {};
+  const { baseUrl, options = {}, login } = req.body || {};
   if (!baseUrl) return res.status(400).json({ error: 'baseUrl is required' });
+  if (login && !['loginUrl', 'username', 'password'].every(key => login[key] && typeof login[key] === 'string')) {
+    return res.status(400).json({ error: 'login needs a loginUrl, username and password' });
+  }
   if (queue.isFull()) {
     return res.status(429).json({ error: 'Server is busy. Please try again in a few minutes.' });
   }
@@ -548,12 +585,22 @@ app.post('/api/capture', async (req, res) => {
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     _captureOnly: true,   // flag: stop after screenshots, wait for /api/analysis call
+    login,
   };
 
   jobs.set(jobId, job);
   await persistJob(job);
 
-  queue.add(jobId, () => runCapturePhase(jobId));
+  queue.add(jobId, async () => {
+    try {
+      await runCapturePhase(jobId);
+    } catch (err) {
+      await forgetPrivateJob(job);
+      throw err;
+    }
+    // In case the analysis is never started
+    if (job.session) setTimeout(() => job._captureOnly && forgetPrivateJob(job).catch(console.error), SESSION_MS).unref();
+  });
 
   res.json({ jobId, status: JOB_STATUS.PENDING });
 });
@@ -573,6 +620,7 @@ app.post('/api/capture/single', async (req, res) => {
     id: jobId,
     status: JOB_STATUS.PENDING,
     analysisData: { websiteUrl: url },
+    recaptureOf: captureJobId,
     progress: { stage: 'initializing', percentage: 0, message: 'Starting capture...' },
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -599,8 +647,9 @@ app.get('/api/capture/:jobId', async (req, res) => {
     updatedAt: job.updatedAt,
     baseUrl: job.analysisData?.websiteUrl,
     ...(job.urlDiscovery && { urlDiscovery: job.urlDiscovery }),
+    captureJobId: job.recaptureOf || job.id, // whose folder the images are in
     ...(job.status === JOB_STATUS.COMPLETED && { results: job.captureResults }),
-    ...(job.status === JOB_STATUS.FAILED && { error: job.error, errorType: job.errorType }),
+    ...(job.status === JOB_STATUS.FAILED && { error: job.error, errorType: job.errorType, loginImage: job.loginImage }),
   });
 });
 
@@ -624,14 +673,14 @@ app.post('/api/analysis', async (req, res) => {
     if (captureJob && captureJob._captureOnly) {
       // Upgrade the capture job to a full analysis job
       captureJob._captureOnly = false;
-      captureJob.analysisData = { ...captureJob.analysisData, ...analysisData };
+      captureJob.analysisData = { ...captureJob.analysisData, ...analysisData, captureJobId };
       // Leave 'completed' (from the capture) before the client starts polling for the analysis
       updateJobStatus(captureJobId, JOB_STATUS.PENDING, {
         progress: { stage: 'initializing', percentage: 0, message: 'Starting analysis...' },
       });
       await persistJob(captureJob);
 
-      queue.add(captureJobId, () => runAnalysisPhase(captureJobId));
+      queue.add(captureJobId, () => runAnalysisPhase(captureJobId).finally(() => forgetPrivateJob(captureJob)));
 
       return res.json({ success: true, jobId: captureJobId, status: captureJob.status });
     }
@@ -653,7 +702,7 @@ app.post('/api/analysis', async (req, res) => {
     await persistJob(job);
 
     // Screenshots already provided — skip capture, run analysis directly
-    queue.add(jobId, () => (hasScreenshots ? runAnalysisPhase(jobId) : processJob(jobId)));
+    queue.add(jobId, () => (hasScreenshots ? runAnalysisPhase(jobId).finally(() => forgetPrivateJob(job)) : processJob(jobId)));
 
     res.json({ success: true, jobId, status: JOB_STATUS.PENDING });
   } catch (err) {
@@ -690,8 +739,16 @@ app.get('/api/jobs', (req, res) => {
 });
 
 // Serve screenshots for the report viewer. Images only: data/ also holds raw analyses.
-app.use('/data', (req, res, next) => {
+app.use('/data', async (req, res, next) => {
   if (!/\.(png|jpe?g|webp)$/i.test(req.path)) return res.status(404).end();
+  // The folder as the file server will read it, not as it was written in the address
+  let folder;
+  try {
+    folder = path.posix.normalize(decodeURIComponent(req.path)).split('/').filter(Boolean)[0];
+  } catch {
+    return res.status(400).end();
+  }
+  if (await fs.pathExists(path.join(__dirname, 'data', folder, PRIVATE_MARKER))) return res.status(404).end();
   res.setHeader('Access-Control-Allow-Origin', '*');
   next();
 }, express.static(path.join(__dirname, 'data')));
@@ -707,6 +764,12 @@ async function runCapturePhase(jobId) {
   const desktopDir = path.join(outputDir, 'desktop');
   await fs.ensureDir(desktopDir);
 
+  if (job.login) {
+    updateJobStatus(jobId, JOB_STATUS.RUNNING, { progress: { stage: 'login', percentage: 5, message: 'Logging in...' } });
+    await startSession(job);
+  }
+  const { session } = job;
+
   // URL Discovery
   updateJobStatus(jobId, JOB_STATUS.URL_DISCOVERY, {
     progress: { stage: 'url_discovery', percentage: 10, message: 'Discovering URLs...' },
@@ -718,10 +781,12 @@ async function runCapturePhase(jobId) {
     concurrency: analysisData.options?.concurrency || 3,
     fastMode: analysisData.options?.fastMode !== false,
     outputDir,
+    session,
+    ...(session && { maxPerCategory: 5 }), // account pages often all sit at one level
   });
 
   const urlResult = await Promise.race([
-    urlService.discover(analysisData.websiteUrl),
+    urlService.discover(session?.url || analysisData.websiteUrl),
     new Promise((_, reject) =>
       setTimeout(() => reject(new Error('URL discovery timeout after 2 minutes')), 120000)
     ),
@@ -731,6 +796,13 @@ async function runCapturePhase(jobId) {
     const err = new Error(urlResult.error || 'No URLs discovered');
     err.errorType = classifyError(err.message);
     throw err;
+  }
+  if (session) {
+    // Whatever else was found, include the page the login leads to and the homepage
+    const key = createDeduplicationKey;
+    const first = [session.url, analysisData.websiteUrl].map(normalizeUrl).filter((url, i, all) => all.findIndex(other => key(other) === key(url)) === i);
+    const others = urlResult.urls.filter(url => !first.some(other => key(other) === key(url)));
+    urlResult.urls = [...first, ...others].slice(0, analysisData.options?.maxPages || 20);
   }
 
   updateJobStatus(jobId, JOB_STATUS.URL_DISCOVERY, {
@@ -745,6 +817,7 @@ async function runCapturePhase(jobId) {
 
   const screenshotService = new ScreenshotService({
     outputDir,
+    session,
     concurrent: analysisData.options?.concurrency || 4,
     timeout: analysisData.options?.timeout || 30000,
     enableInteractiveCapture: analysisData.options?.captureInteractive !== false,
@@ -760,7 +833,7 @@ async function runCapturePhase(jobId) {
     throw err;
   }
 
-  const screenshotsWithUrls = await uploadScreenshotsToSupabase(jobId, screenshotResult.successful || []);
+  const screenshotsWithUrls = await uploadScreenshotsToSupabase(jobId, screenshotResult.successful || [], job.isPrivate);
 
   const screenshots = screenshotsWithUrls.map(entry => ({
     url: entry.url,
@@ -784,15 +857,22 @@ async function runCapturePhase(jobId) {
 // ─── Single-page recapture ────────────────────────────────────────────────────
 
 async function recapturePage(jobId, url, captureJobId) {
-  const outputDir = path.join(__dirname, 'data', `job_${jobId}`);
+  const outputDir = jobDir(jobId);
+  const session = jobs.get(captureJobId)?.session;
+  const isPrivate = Boolean(session) || await images.hasPrivateImages(captureJobId);
+  if (isPrivate && !session) {
+    throw new Error('We are no longer logged in to this site. Upload a screenshot of this page instead, or scan the site again.');
+  }
+  if (isPrivate) await markPrivate(jobs.get(jobId));
   try {
-    const { successful, failed } = await new ScreenshotService({ outputDir, timeout: 30000 }).captureAll([url]);
+    const { successful, failed } = await new ScreenshotService({ outputDir, session, timeout: 30000 }).captureAll([url]);
     if (!successful.length) throw new Error(failed[0]?.error.split('\n')[0] || 'Page could not be captured');
 
     // Stored with the original capture, under new names so the old images aren't overwritten
     const uploaded = await uploadScreenshotsToSupabase(
       captureJobId,
-      successful.map(entry => ({ ...entry, filename: `recapture-${jobId.slice(0, 8)}_${entry.filename}` }))
+      successful.map(entry => ({ ...entry, filename: `recapture-${jobId.slice(0, 8)}_${entry.filename}` })),
+      isPrivate
     );
     if (uploaded.some(entry => !entry.storageUrl)) throw new Error('The new screenshots could not be saved');
 
@@ -825,6 +905,8 @@ async function runAnalysisPhase(jobId) {
     ? analysisData.screenshots
     : job.captureResults?.screenshots || [];
   const desktopDir = path.join(__dirname, 'data', `job_${jobId}`, 'desktop');
+  const privatePath = screenshot => images.privatePath(screenshot.data?.storageUrl, analysisData.captureJobId);
+  if (job.isPrivate || screenshots.some(privatePath)) await markPrivate(job);
 
   // Reconcile disk with the user-edited screenshots list:
   // delete any image files on disk that are NOT in the current screenshots array.
@@ -854,7 +936,8 @@ async function runAnalysisPhase(jobId) {
   let customIndex = existingCount + 1;
   for (const screenshot of screenshots) {
     const storageUrl = screenshot.data?.storageUrl;
-    if (!isStorageUrl(storageUrl)) continue;
+    const storedPrivately = privatePath(screenshot);
+    if (!storedPrivately && !isStorageUrl(storageUrl)) continue;
     if (screenshot.data?.filename && await fs.pathExists(path.join(desktopDir, screenshot.data.filename))) continue;
 
     const pageUrl = screenshot.url;
@@ -874,9 +957,12 @@ async function runAnalysisPhase(jobId) {
     const destPath = path.join(desktopDir, localFilename);
     try {
       await fs.ensureDir(desktopDir);
-      await downloadFile(storageUrl, destPath);
+      const download = suffix => (storedPrivately
+        ? images.downloadPrivate(storedPrivately + suffix, destPath + suffix)
+        : downloadFile(storageUrl + suffix, destPath + suffix));
+      await download('');
       // Uploaded screenshots have no element positions
-      await downloadFile(storageUrl + ELEMENT_MAP_SUFFIX, destPath + ELEMENT_MAP_SUFFIX).catch(() => {});
+      await download(ELEMENT_MAP_SUFFIX).catch(() => {});
       if (!screenshot.data) screenshot.data = {};
       screenshot.data.filename = localFilename;
       screenshot.data.path = `desktop/${localFilename}`;
@@ -902,7 +988,9 @@ async function runAnalysisPhase(jobId) {
   const httpUrls = [...new Set(screenshots.map(s => s.url).filter(u => u?.startsWith('http')))];
 
   const analysisInput = {
-    urls: httpUrls.length ? httpUrls : undefined,
+    // Lighthouse can't log in, so it would measure the login page
+    urls: httpUrls.length && !job.isPrivate ? httpUrls : undefined,
+    session: job.session,
     organizationName: analysisData.organizationName,
     organizationType: 'organization',
     organizationPurpose: analysisData.primaryGoal || analysisData.sitePurpose,
@@ -959,6 +1047,8 @@ app.use((err, req, res, next) => {
 });
 
 // ─── Start ────────────────────────────────────────────────────────────────────
+
+removeLeftovers().catch(err => console.error('Could not remove old private scans:', err.message));
 
 app.listen(PORT, () => {
   console.log(`🚀 Vuxi Pipeline Service running on port ${PORT}`);

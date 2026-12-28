@@ -16,6 +16,9 @@ const { pickTopProblems } = require('../top-problems');
 const { ScreenshotService } = require('../screenshot');
 const { prepareSectionsForLLM } = require('../llm-analysis/utils');
 const http = require('http');
+const { logIn, isRiskyUrl } = require('../login');
+const { URLDiscoveryService } = require('../url-discovery');
+const { createImageStore } = require('../image-store');
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 5));
 const reply = (text, stop_reason = 'end_turn') => ({ stop_reason, content: [{ type: 'text', text }] });
@@ -275,7 +278,7 @@ async function testVisitorTasks() {
     assert.deepStrictEqual(task.steps.map(({ action }) => action), [
       'Clicked “Pay elsewhere”, which leads to another website (other.example)',
       'Clicked “Redirects”, which leads to another website (localhost)',
-      'Clicked “Chat”', 'Clicked “Quick join”, which would send a form, so we stopped there', 'Clicked “Plans”', 'Got there',
+      'Clicked “Chat”', 'Clicked “Quick join”, which would send or change something, so we stopped there', 'Clicked “Plans”', 'Got there',
     ]);
     assert.strictEqual(task.steps.at(-1).url, `${url}plans`); // opened here although the link asks for a new tab
     assert.deepStrictEqual([task.outcome, task.previousOutcome], ['done', 'stuck']);
@@ -338,10 +341,125 @@ async function testPageCapture() {
   }
 }
 
+async function testLogin() {
+  for (const [path, risky] of Object.entries({
+    '/logout': true, '/account/sign-out?x': true, '/userLogout': true, '/projects/3/delete': true, '/deleteUser?id=1': true, '/orders?action=cancel': true,
+    '/catalogoutlet': false, '/blog': false, '/items?removed=false': false, '/orders/cancelled': false,
+  })) assert.strictEqual(isRiskyUrl(`https://x.com${path}`), risky, path);
+
+  const requests = [];
+  const page = body => `<h1>App</h1>${body}`;
+  const loginForm = `<form action="/newsletter"><input type="email" name="news"><button>Join</button></form>
+    <form method="post" action="/login"><input name="company"><input name="username"><input type="password" name="password"><button type="button">Show</button><button>Log in</button></form>`;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      requests.push(`${req.method} ${req.url}`);
+      const loggedIn = /sid=ok/.test(req.headers.cookie || '');
+      const send = (html, headers = {}, status = 200) => res.writeHead(status, { 'Content-Type': 'text/html', ...headers }).end(html);
+      if (req.url === '/login' && req.method === 'POST') {
+        const form = new URLSearchParams(body);
+        if (form.get('username') === 'code') return send(page('Enter it <input name="otp">'));
+        if (form.get('username') !== 'ann' || form.get('password') !== 'pa55 word') return send(page(`Wrong${loginForm}`));
+        return send('', { Location: '/dashboard', 'Set-Cookie': 'sid=ok; HttpOnly; Path=/' }, 303);
+      }
+      if (req.url === '/login') return send(page(loginForm));
+      if (req.url === '/two-step') return send(page(`<input type="email" id="user"><button onclick="document.getElementById('second').hidden = false">Next</button>
+        <div id="second" hidden><input type="password"><button onclick="if (document.querySelector('[type=password]').value === 'pa55 word') { localStorage.token = 1; location = '/spa'; }">Sign in</button></div>`));
+      if (req.url === '/spa') return send(page(`<script>if (!localStorage.token) location = '/login'</script>`));
+      if (req.url === '/gone') return send(page('Not found'), {}, 404);
+      if (req.url === '/empty') return send(page('No form here'));
+      if (req.url === '/') return send(page('<a href="/login">Log in</a>'));
+      if (!loggedIn) return send('', { Location: '/login' }, 302);
+      if (req.url === '/graphql') return send(JSON.stringify({ name: 'Ann' }));
+      if (req.url === '/dashboard') return send(page(`<p id="name"></p><a href="/settings">Settings</a><a href="/account/plan">Plan</a><a href="/logout">Log out</a><a href="/items/1/delete">x</a>
+        <button onclick="history.pushState(0, '', '/reports')">Reports</button><button onclick="localStorage.clear(); fetch('/session', { method: 'DELETE' })">Log out</button>
+        <button onclick="fetch('/orders', { method: 'POST' })">Reorder</button><button onclick="location = '/items/1/remove'">Tidy</button>
+        <script>const ask = query => fetch('/graphql', { method: 'POST', body: JSON.stringify({ query }) }).then(r => r.json());
+          ask('query { me { name } }').then(me => { document.getElementById('name').textContent = 'Hello ' + me.name; }); ask('mutation { seen }').catch(() => {});</script>`));
+      if (req.url === '/expired') return send('', { Location: '/login' }, 302);
+      send(page(req.url === '/settings' ? 'Change password <input type="password">' : 'A page'));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vuxi-test-'));
+  const login = (page, username = 'ann', password = 'pa55 word') => logIn({ loginUrl: base + page, username, password });
+  try {
+    const refused = async (attempt, message) => assert.rejects(attempt, err => {
+      assert(message.test(err.message), err.message);
+      assert(!err.message.includes('pa55') && err.errorType === 'login_failed' && err.image.length > 1000);
+      return true;
+    });
+    const [session, spa] = await Promise.all([
+      login('/login'), login('/two-step'),
+      refused(login('/login', 'ann', 'pa55 wrong'), /didn't accept/), refused(login('/login', 'code'), /verification code/),
+      refused(login('/empty'), /couldn't find/), refused(login('/gone'), /didn't open \(error 404\)/),
+    ]);
+    assert.strictEqual(session.url, `${base}/dashboard`);
+    assert.strictEqual(spa.url, `${base}/spa`);
+    assert(!JSON.stringify([session, spa]).includes('pa55'));
+
+    requests.length = 0;
+    const { urls } = await new URLDiscoveryService({ outputDir: dir, session, waitTime: 0 }).discover(session.url);
+    assert.deepStrictEqual(urls.map(url => url.slice(base.length)).sort(), ['/account/plan', '/dashboard', '/reports', '/settings']);
+
+    const { successful, failed } = await new ScreenshotService({ outputDir: dir, session }).captureAll([`${base}/dashboard`, `${base}/settings`, `${base}/expired`]);
+    assert.deepStrictEqual(failed.map(({ url }) => url), [`${base}/expired`]);
+    assert.deepStrictEqual([...new Set(successful.map(({ url }) => url))], [`${base}/dashboard`, `${base}/settings`]);
+
+    const prompts = [];
+    const moves = ['Reorder', 'Tidy', 'Plan'];
+    const [task] = await runVisitorTasks({ url: session.url, session, outputDir: dir, previousTasks: [{ goal: 'See my plan', success: 's' }] }, {
+      client: { messages: { create: async ({ messages }) => {
+        prompts.push(messages[0].content[1].text);
+        const label = moves.shift();
+        const element = label && prompts.at(-1).match(new RegExp(`(e\\d+) .*"${label}"`))[1];
+        return reply(JSON.stringify({ thought: 't', action: label ? 'click' : 'finish', element: element || '', text: '', outcome: label ? 'not_finished' : 'done', summary: 's', fix: '' }));
+      } } },
+    });
+    assert(prompts[0].includes('logged in to') && !prompts[0].includes('"Log out"'));
+    assert.deepStrictEqual(task.steps.map(({ action }) => action), [
+      'Clicked “Reorder”', 'Clicked “Tidy”, which would send or change something, so we stopped there', 'Clicked “Plan”', 'Got there',
+    ]);
+    // Reading over POST worked; nothing was sent, changed or logged out
+    const others = [...new Set(requests.filter(request => !request.startsWith('GET')))];
+    assert.deepStrictEqual(others, ['POST /graphql']);
+    assert(!requests.some(request => /logout|delete|remove/.test(request)));
+  } finally {
+    server.close();
+    await fs.remove(dir);
+  }
+}
+
+async function testImageStore() {
+  const calls = [];
+  const bucket = name => ({
+    upload: async path => { calls.push([name, path]); return {}; },
+    getPublicUrl: path => ({ data: { publicUrl: `public/${path}` } }),
+  });
+  let existing = null;
+  const store = createImageStore({ storage: {
+    from: bucket, getBucket: async () => ({ data: existing }), createBucket: async (name, options) => { calls.push([name, options]); return {}; },
+  } }, 'https://db.example');
+  await store.ensurePrivateBucket();
+  existing = { public: true };
+  await assert.rejects(store.ensurePrivateBucket(), /must not be public/);
+  assert.strictEqual(await store.upload('job_a/1.png', '', 'image/png'), 'public/job_a/1.png');
+  const url = await store.upload('job_a/1.png', '', 'image/png', true);
+  assert.deepStrictEqual(calls, [['screenshots-private', { public: false }], ['screenshots', 'job_a/1.png'], ['screenshots-private', 'job_a/1.png']]);
+  assert.strictEqual(store.privatePath(url, 'a'), 'job_a/1.png');
+  for (const foreign of [url.replace('job_a', 'job_b'), url.replace('1.png', '..%2Fjob_b%2F1.png'), 'https://db.example/storage/v1/object/public/screenshots/job_a/1.png', undefined]) {
+    assert.strictEqual(store.privatePath(foreign, 'a'), null, foreign);
+  }
+}
+
 (async () => {
   await testQueue();
+  await testImageStore();
   // These wait on browsers and don't touch each other
-  await Promise.all([testPageCapture(), testCookieConsent(), testVisitorTasks()]);
+  await Promise.all([testPageCapture(), testCookieConsent(), testVisitorTasks(), testLogin()]);
   await testWalkthrough();
   await testRescan();
   await testFormatter();

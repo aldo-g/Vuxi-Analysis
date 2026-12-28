@@ -124,9 +124,10 @@ function isSameDomain(url1, url2) {
  * Checks if a URL should be excluded based on patterns
  * @param {string} url - URL to check
  * @param {RegExp[]} excludePatterns - Array of regex patterns
+ * @param {boolean} loggedIn - Keeps account pages, which are what a logged-in scan is for
  * @returns {boolean} True if URL should be excluded
  */
-function shouldExcludeUrl(url, excludePatterns = []) {
+function shouldExcludeUrl(url, excludePatterns = [], loggedIn = false) {
   // Enhanced exclusions for reducing similar content - but keep important pages
   const defaultExclusions = [
     // File types
@@ -153,7 +154,6 @@ function shouldExcludeUrl(url, excludePatterns = []) {
     
     // Author pages
     /\/author\//i,
-    /\/users\//i,
     
     // Date-specific URLs
     /\/\d{2}-\d{2}-\d{2}-\d{2}$/i,
@@ -164,12 +164,8 @@ function shouldExcludeUrl(url, excludePatterns = []) {
     /\/""$/i,
     
     // Admin/system pages
-    /\/admin/i,
     /\/login/i,
     /\/register/i,
-    /\/cart/i,
-    /\/checkout/i,
-    /\/account/i,
     
     // Search and filter URLs
     /\/search\?/i,
@@ -197,7 +193,9 @@ function shouldExcludeUrl(url, excludePatterns = []) {
     /\/(newsletter|subscribe)$/i
   ];
   
-  const allPatterns = [...defaultExclusions, ...excludePatterns];
+  const accountPages = [/\/users\//i, /\/admin/i, /\/cart/i, /\/checkout/i, /\/account/i];
+  
+  const allPatterns = [...defaultExclusions, ...(loggedIn ? [] : accountPages), ...excludePatterns];
   
   return allPatterns.some(pattern => pattern.test(url));
 }

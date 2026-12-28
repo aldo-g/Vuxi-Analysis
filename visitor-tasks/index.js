@@ -5,6 +5,7 @@ const { chromium } = require('playwright');
 const sharp = require('sharp');
 const { openPage } = require('../screenshot/page-capture');
 const { dismissCookies } = require('../screenshot/cookie-consent');
+const { isRead, isRisky, isRiskyLabel } = require('../login');
 const { requestJSON, object } = require('../llm-analysis/request-json');
 
 const MAX_TASKS = 3;
@@ -28,7 +29,7 @@ const image = buffer => ({ type: 'image', source: { type: 'base64', media_type: 
 const screenshot = page => page.screenshot({ type: 'jpeg', quality: 70, animations: 'disabled', timeout: 20000 });
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const getTasksPrompt = ({ url, organizationName, primaryGoal, targetAudience }) => `Choose ${MAX_TASKS} things a first-time visitor would most want to do on this website, to test how easy they are. The screenshot shows its homepage.
+const getTasksPrompt = ({ url, organizationName, primaryGoal, targetAudience, session }) => `Choose ${MAX_TASKS} things ${session ? 'a customer who has just logged in' : 'a first-time visitor'} would most want to do on this website, to test how easy they are. The screenshot shows ${session ? 'the page they land on after logging in' : 'its homepage'}.
 
 URL: ${url}
 Organization: ${organizationName}
@@ -39,11 +40,13 @@ For each:
 
 Rules:
 - The first goal should be the one that matters most to the site's main goal.
-- Choose goals this kind of organization would be expected to support, even if the homepage doesn't show how.
-- Each must be possible without an account and without sending, buying or booking anything. For goals such as signing up, booking or getting in touch, success is reaching the form, the first step or the contact details.
+- Choose goals this kind of organization would be expected to support, even if this page doesn't show how.
+${session
+  ? '- They are already logged in, so choose things people log in for. Each must be possible without sending, buying, saving, changing or deleting anything: success is seeing the information, or reaching the form or button that would do it.\n- The account may be nearly empty, so don\'t choose goals that need existing data unless the screenshot shows it.'
+  : '- Each must be possible without an account and without sending, buying or booking anything. For goals such as signing up, booking or getting in touch, success is reaching the form, the first step or the contact details.'}
 - Make the goals different from each other.`;
 
-const getMovePrompt = ({ task, url, title, position, elements, history, last }) => `You are a first-time visitor to a website, using it on a computer. The screenshot shows what is on your screen now.
+const getMovePrompt = ({ task, url, title, position, elements, history, last, session }) => `You are ${session ? 'a customer using a website you are logged in to' : 'a first-time visitor to a website, using it'} on a computer. The screenshot shows what is on your screen now.
 
 You want to: ${task.goal}
 You have managed it when: ${task.success}
@@ -85,13 +88,14 @@ function sameSite(url, home) {
 }
 
 // A browser that can look but not act: whatever is clicked, nothing can be sent, bought or changed.
-async function openReadOnlyPage(browser, startUrl) {
+async function openReadOnlyPage(browser, startUrl, session) {
   const context = await browser.newContext({
     viewport: VIEWPORT,
     userAgent: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${browser.version().split('.')[0]}.0.0.0 Safari/537.36`,
     reducedMotion: 'reduce',
     colorScheme: 'light',
     acceptDownloads: false,
+    storageState: session?.storageState,
     serviceWorkers: 'block', // their requests would not pass through the filter below
   });
   try {
@@ -102,7 +106,7 @@ async function openReadOnlyPage(browser, startUrl) {
     context.on('page', popup => popup.close().catch(() => {}));
     await context.route('**/*', route => {
       const request = route.request();
-      if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method())) {
+      if (!isRead(request) || (session && isRisky(request))) {
         // Some sites also load content this way, so a visitor who got stuck may not be the site's fault
         if (/^(xhr|fetch)$/.test(request.resourceType()) && (state.searched || new URL(request.url()).hostname === state.home)) state.blocked = true;
         if (request.isNavigationRequest()) {
@@ -205,7 +209,7 @@ async function act(page, state, move, element) {
   }
   if (await dismissCookies(page)) await pause(500);
   if (state.leftTo) action += `, which leads to another website (${state.leftTo})`;
-  else if (state.stopped) action += ', which would send a form, so we stopped there';
+  else if (state.stopped) action += ', which would send or change something, so we stopped there';
   return { action };
 }
 
@@ -225,16 +229,17 @@ async function look(page) {
   }
 }
 
-async function runTask(browser, task, name, { url, outputDir, client, model }) {
-  const { context, page, state } = await openReadOnlyPage(browser, url);
+async function runTask(browser, task, name, { url, outputDir, client, model, session }) {
+  const { context, page, state } = await openReadOnlyPage(browser, url, session);
   const deadline = Date.now() + TASK_MS;
   const steps = [];
   try {
     while (true) {
-      const { elements, position, buffer, title } = await look(page);
+      const { elements: found, position, buffer, title } = await look(page);
+      const elements = session ? found.filter(({ label }) => !isRiskyLabel(label)) : found;
       const last = steps.length === MAX_STEPS - 1 || Date.now() > deadline;
       const prompt = getMovePrompt({
-        task, position, elements, last, title, url: page.url(), history: steps.map(step => `${step.action} (from ${step.position})`),
+        task, position, elements, last, title, session, url: page.url(), history: steps.map(step => `${step.action} (from ${step.position})`),
       });
       const move = await requestJSON(client, model, [image(buffer), { type: 'text', text: prompt }], MOVE_SCHEMA);
 
@@ -263,7 +268,7 @@ async function runTask(browser, task, name, { url, outputDir, client, model }) {
  * Sends AI visitors to the live site to try what real visitors want to do, recording each step.
  * Returns [] or fewer tasks when the site can't be tried: the report is complete without them.
  */
-async function runVisitorTasks({ url, outputDir, previousTasks = [], ...organization }, options = {}) {
+async function runVisitorTasks({ url, outputDir, previousTasks = [], session, ...organization }, options = {}) {
   const model = options.model || process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-6';
   const client = options.client || new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, maxRetries: 4 });
   let browser;
@@ -276,15 +281,15 @@ async function runVisitorTasks({ url, outputDir, previousTasks = [], ...organiza
     // The same tasks as last time, so that the two reports can be compared
     let tasks = previousTasks.map(({ goal, success, outcome }) => ({ goal, success, previousOutcome: outcome }));
     if (!tasks.length) {
-      const { context, page } = await openReadOnlyPage(browser, url);
+      const { context, page } = await openReadOnlyPage(browser, url, session);
       try {
-        const content = [image((await look(page)).buffer), { type: 'text', text: getTasksPrompt({ url, ...organization }) }];
+        const content = [image((await look(page)).buffer), { type: 'text', text: getTasksPrompt({ url, session, ...organization }) }];
         ({ tasks } = await requestJSON(client, model, content, TASKS_SCHEMA));
       } finally {
         await context.close().catch(() => {});
       }
     }
-    const about = { url, outputDir, client, model };
+    const about = { url, outputDir, client, model, session };
     const results = await Promise.allSettled(tasks.slice(0, MAX_TASKS).map(async (task, i) => {
       const first = await runTask(browser, task, `${i + 1}a`, about);
       // One lost visitor may be chance: it is only a problem with the site if a second gets stuck too

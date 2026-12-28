@@ -8,6 +8,11 @@ const {
   deduplicateUrls,
   applyUrlDiversityFilters
 } = require('./utils');
+const { openSession, isRiskyLabel, isRiskyUrl } = require('../login');
+
+// The scan allows two minutes for finding pages
+const SESSION_CLICKING_MS = 50000;
+const SESSION_CRAWL_MS = 80000;
 
 class URLCrawler {
   constructor(options = {}) {
@@ -27,6 +32,8 @@ class URLCrawler {
       ...options.diversityOptions
     };
 
+    this.session = options.session; // set when the site was logged in to
+    this.clickedLabels = new Set();
     this.visitedUrls = new Set();
     this.discoveredUrls = new Set();
     this.urlsToVisit = [];
@@ -48,6 +55,26 @@ class URLCrawler {
     };
   }
 
+  excluded(url) {
+    return shouldExcludeUrl(url, this.excludePatterns, Boolean(this.session)) || Boolean(this.session && isRiskyUrl(url));
+  }
+
+  async newPage(browser) {
+    if (!this.session) return browser.newPage();
+    const context = await openSession(browser, this.session);
+    const page = await context.newPage();
+    page.on('close', () => context.close().catch(() => {}));
+    return page;
+  }
+
+  // Apps behind a login often never stop loading, so there we don't insist on it
+  async visit(page, url) {
+    if (!this.session) return page.goto(url, { waitUntil: 'networkidle', timeout: this.timeout });
+    const response = await page.goto(url, { waitUntil: 'load', timeout: this.timeout });
+    await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
+    return response;
+  }
+
   async extractLinks(page, baseUrl) {
     try {
       await page.waitForTimeout(500);
@@ -65,7 +92,7 @@ class URLCrawler {
         if (!isSameDomain(domainCheckUrl, link)) continue;
 
         const normalizedUrl = normalizeUrl(link);
-        if (shouldExcludeUrl(normalizedUrl, this.excludePatterns)) continue;
+        if (this.excluded(normalizedUrl)) continue;
 
         const dedupKey = createDeduplicationKey(normalizedUrl);
         if (this.deduplicationKeys.has(dedupKey)) {
@@ -121,9 +148,15 @@ class URLCrawler {
     }
 
     for (const { i, text } of elementTexts) {
+      if (this.session) {
+        // The same menu is on every page
+        if (Date.now() - this.stats.startTime > SESSION_CLICKING_MS) break;
+        if (isRiskyLabel(text) || this.clickedLabels.has(text)) continue;
+        this.clickedLabels.add(text);
+      }
       try {
         // Always reload to get a clean page state before each click
-        await page.goto(urlBefore, { waitUntil: 'networkidle', timeout: this.timeout });
+        await this.visit(page, urlBefore);
         await page.waitForTimeout(300);
 
         // Re-find the element by its position among filtered elements
@@ -151,7 +184,7 @@ class URLCrawler {
           if (
             isValidUrl(normalized) &&
             isSameDomain(domainCheckUrl, normalized) &&
-            !shouldExcludeUrl(normalized, this.excludePatterns) &&
+            !this.excluded(normalized) &&
             !this.discoveredUrls.has(normalized)
           ) {
             const dedupKey = createDeduplicationKey(normalized);
@@ -160,7 +193,7 @@ class URLCrawler {
               const verifyPage = await page.context().newPage();
               let directlyLoadable = false;
               try {
-                await verifyPage.goto(normalized, { waitUntil: 'networkidle', timeout: this.timeout });
+                await this.visit(verifyPage, normalized);
                 const landedUrl = normalizeUrl(verifyPage.url());
                 directlyLoadable = landedUrl === normalized;
               } catch {
@@ -191,7 +224,7 @@ class URLCrawler {
   async crawlPage(browser, url, pageIndex) {
     let page = null;
     try {
-      page = await browser.newPage();
+      page = await this.newPage(browser);
 
       if (this.fastMode) {
         await page.route('**/*', (route) => {
@@ -201,15 +234,12 @@ class URLCrawler {
           if (['image', 'media'].includes(resourceType)) {
             route.abort();
           } else {
-            route.continue();
+            route.fallback(); // on to the login's own filter, if any
           }
         });
       }
 
-      const response = await page.goto(url, {
-        waitUntil: 'networkidle',
-        timeout: this.timeout
-      });
+      const response = await this.visit(page, url);
 
       if (!response || response.status() >= 400) {
         this.stats.pagesSkipped++;
@@ -243,10 +273,10 @@ class URLCrawler {
 
       // SPA discovery needs a clean page without the fastMode route interceptor
       // (the interceptor blocks navigation triggered by JS clicks)
-      const spaPage = await browser.newPage();
+      const spaPage = await this.newPage(browser);
       let spaRoutes = [];
       try {
-        await spaPage.goto(url, { waitUntil: 'networkidle', timeout: this.timeout });
+        await this.visit(spaPage, url);
         spaRoutes = await this.discoverSpaRoutes(spaPage, url);
       } finally {
         await spaPage.close();
@@ -300,6 +330,7 @@ class URLCrawler {
       let processedCount = 0;
 
       while (this.urlsToVisit.length > 0 && processedCount < this.maxPages) {
+        if (this.session && Date.now() - this.stats.startTime > SESSION_CRAWL_MS) break;
         const batchSize = Math.min(this.concurrency, this.urlsToVisit.length, this.maxPages - processedCount);
         const currentBatch = [];
 

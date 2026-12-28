@@ -522,6 +522,14 @@
             h1, h2 { page-break-after: avoid; }
         }
         
+        /* Brand */
+        .brand-logo {
+            display: block;
+            height: 40px;
+            width: auto;
+            margin-bottom: var(--space-8);
+        }
+        
         /* Utilities */
         .fade-in {
             animation: fadeIn 0.6s ease-out;
@@ -540,6 +548,17 @@
     <div class="page-container">
         <div class="container fade-in">
             <div class="container-inner">
+                <svg class="brand-logo" viewBox="0 -36 412 172" role="img" aria-label="Vuxi">
+                    <g fill="#0F172A">
+                        <path d="M0 0H18L54 80L90 0H108L62 100H46Z"/>
+                        <path d="M150 0H166V57A27 27 0 0 0 220 57V0H236V57A43 43 0 0 1 150 57Z"/>
+                        <path d="M252 0H271L344 100H325Z"/>
+                        <path d="M325 0H344L271 100H252Z"/>
+                        <path d="M396 0H412V100H396Z"/>
+                        <path d="M396 -36H412V-20H396Z"/>
+                    </g>
+                    <path d="M127 -6V-31H155M339 -31H367V-6M367 106V131H339M155 131H127V106" fill="none" stroke="#0D9488" stroke-width="10"/>
+                </svg>
                 {% block content %}{% endblock %}
             </div>
         </div>
